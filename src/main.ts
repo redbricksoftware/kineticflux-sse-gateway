@@ -1,12 +1,32 @@
 import { NestFactory } from '@nestjs/core';
+import helmet from 'helmet';
+import { json } from 'express';
+import { KFLogger } from '@kineticflux/logger';
 import { AppModule } from './app.module';
-import { validateSvcInternalUrl } from './bootValidation';
+import { validateSvcInternalUrl, requireCorsOrigins } from './bootValidation';
+import { GlobalExceptionFilter } from './httpException.filter';
 
 async function bootstrap(): Promise<void> {
   validateSvcInternalUrl(process.env.SVC_INTERNAL_URL);
-  const app = await NestFactory.create(AppModule);
+
+  const isDev = process.env.NODE_ENV === 'development';
+  const origins = requireCorsOrigins(process.env.CORS_ALLOWED_ORIGINS);
+
+  const logger = new KFLogger({ service: 'sse-gateway' });
+
+  const app = await NestFactory.create(AppModule, { bufferLogs: true });
+  app.useLogger(logger);
+
+  app.use(helmet()); // also strips X-Powered-By
+  app.enableCors({
+    origin: isDev ? true : origins, // strict allowlist in non-dev; no '*' reflection
+    credentials: true,
+  });
+  app.use(json({ limit: '16kb' })); // SSE is GET-only; defence-in-depth
+  app.useGlobalFilters(new GlobalExceptionFilter());
+
   const port = process.env.SSE_GATEWAY_PORT ?? 3002;
   await app.listen(port);
-  console.log(`sse-gateway listening on :${port}`);
+  logger.log(`sse-gateway listening on :${port}`);
 }
 void bootstrap();

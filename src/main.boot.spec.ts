@@ -1,4 +1,4 @@
-import { validateSvcInternalUrl } from './bootValidation';
+import { validateSvcInternalUrl, requireCorsOrigins } from './bootValidation';
 
 describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('allows any value in development', () => {
@@ -16,5 +16,19 @@ describe('validateSvcInternalUrl (HIGH-3)', () => {
   });
   it('allows an https internal/cluster host (incl. private IP) in production', () => {
     expect(() => validateSvcInternalUrl('https://svc.svc.cluster.local:3000', 'production')).not.toThrow();
+  });
+});
+
+describe('requireCorsOrigins (HIGH-2)', () => {
+  it('requires CORS_ALLOWED_ORIGINS outside development', () => {
+    expect(() => requireCorsOrigins('', 'production')).toThrow(/CORS_ALLOWED_ORIGINS/);
+  });
+  it('parses a comma-separated allowlist in production', () => {
+    expect(requireCorsOrigins('https://app.kineticflux.com', 'production')).toEqual([
+      'https://app.kineticflux.com',
+    ]);
+  });
+  it('returns empty list in development without throwing', () => {
+    expect(requireCorsOrigins('', 'development')).toEqual([]);
   });
 });
