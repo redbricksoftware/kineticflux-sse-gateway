@@ -12,6 +12,9 @@
     "incremental": true,
     "strict": true,
     "esModuleInterop": true,
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "paths": {
+      "@kineticflux/shared-dto/network": ["./node_modules/@kineticflux/shared-dto/dist/network/index.d.ts"]
+    }
   }
 }

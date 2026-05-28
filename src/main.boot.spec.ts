@@ -1,0 +1,20 @@
+import { validateSvcInternalUrl } from './bootValidation';
+
+describe('validateSvcInternalUrl (HIGH-3)', () => {
+  it('allows any value in development', () => {
+    expect(() => validateSvcInternalUrl('http://localhost:3000', 'development')).not.toThrow();
+  });
+  it('rejects missing url in production', () => {
+    expect(() => validateSvcInternalUrl(undefined, 'production')).toThrow(/required/i);
+  });
+  it('rejects http scheme in production', () => {
+    expect(() => validateSvcInternalUrl('http://svc.internal:3000', 'production')).toThrow(/scheme/i);
+  });
+  it('rejects loopback host in production', () => {
+    expect(() => validateSvcInternalUrl('https://localhost:3000', 'production')).toThrow(/blocked|loopback/i);
+    expect(() => validateSvcInternalUrl('https://127.0.0.1:3000', 'production')).toThrow(/blocked|loopback/i);
+  });
+  it('allows an https internal/cluster host (incl. private IP) in production', () => {
+    expect(() => validateSvcInternalUrl('https://svc.svc.cluster.local:3000', 'production')).not.toThrow();
+  });
+});

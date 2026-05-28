@@ -39,4 +39,10 @@ describe('TokenValidatorService', () => {
 
     await expect(service.validate('Bearer some-token')).rejects.toThrow(UnauthorizedException);
   });
+
+  it('rejects a non-Bearer Authorization header before any HTTP call (HIGH-3)', async () => {
+    await expect(service.validate('Basic abc')).rejects.toBeInstanceOf(UnauthorizedException);
+    await expect(service.validate('Bearer bad\r\ninjected')).rejects.toBeInstanceOf(UnauthorizedException);
+    expect(mockedAxios.get).not.toHaveBeenCalled();
+  });
 });
