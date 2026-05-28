@@ -47,7 +47,9 @@ export class SseFanoutService {
       try {
         const parsed = JSON.parse(message) as { type: string; runId: string };
         if (parsed.runId !== runId) return;
-        res.write(`event: ${parsed.type}\ndata: ${message}\n\n`);
+        const safeType = String(parsed.type).replace(/[\r\n]/g, '');
+        const safeData = message.replace(/\r?\n/g, '\ndata: '); // multi-line SSE encoding preserves JSON
+        res.write(`event: ${safeType}\ndata: ${safeData}\n\n`);
         if (parsed.type === 'run-finished') {
           cleanup();
         }

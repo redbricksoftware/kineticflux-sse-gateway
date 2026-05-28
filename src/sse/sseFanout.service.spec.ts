@@ -72,6 +72,23 @@ describe('SseFanoutService', () => {
     expect(runEventsChannel(runId)).toBe(`${RUN_EVENTS_CHANNEL_PREFIX}${runId}`);
   });
 
+  it('strips CR/LF from the event type before writing the SSE frame (MEDIUM-5)', async () => {
+    const res = makeRes();
+    const runId = 'run-evil';
+    const promise = service.subscribe(runId, 'org-abc', res);
+
+    // A buggy/compromised publisher embeds a newline + synthetic SSE field in `type`.
+    const evil = JSON.stringify({ type: 'run-finished\ndata: injected', runId });
+    redis.emit('message', runEventsChannel(runId), evil);
+
+    await promise;
+
+    const frame = (res._written as string[]).join('');
+    // CR/LF stripped from type → no injected standalone field, type collapsed.
+    expect(frame).toContain('event: run-finisheddata: injected');
+    expect(frame).not.toMatch(/event: run-finished\ndata: injected/);
+  });
+
   it('unsubscribes and ends response on run-finished event', async () => {
     const res = makeRes();
     const promise = service.subscribe('run-456', 'org-abc', res);
