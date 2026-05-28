@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { Response } from 'express';
 import type Redis from 'ioredis';
+import { runEventsChannel } from '../constants';
 
 export const SUBSCRIBER_REDIS = 'SUBSCRIBER_REDIS';
 
@@ -27,7 +28,7 @@ export class SseFanoutService {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
-    const channel = `kf:run:${runId}`;
+    const channel = runEventsChannel(runId);
     let cleaned = false;
 
     const cleanup = (): void => {

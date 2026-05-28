@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { EventEmitter } from 'events';
 import { SseFanoutService, SUBSCRIBER_REDIS } from './sseFanout.service';
+import { runEventsChannel, RUN_EVENTS_CHANNEL_PREFIX } from '../constants';
 
 function makeRes() {
   const written: string[] = [];
@@ -59,6 +60,16 @@ describe('SseFanoutService', () => {
     expect(res.flushHeaders).toHaveBeenCalled();
     expect(res._written.some((f: string) => f.includes('event: vertex-started'))).toBe(true);
     expect(res._written.some((f: string) => f.includes('"runId":"run-123"'))).toBe(true);
+  });
+
+  it('subscribes to the channel derived from the shared prefix (MEDIUM-4)', async () => {
+    const res = makeRes();
+    const runId = 'run-xyz';
+    const promise = service.subscribe(runId, 'org-abc', res);
+    redis.emit('message', runEventsChannel(runId), JSON.stringify({ type: 'run-finished', runId }));
+    await promise;
+    expect(redis.subscribe).toHaveBeenCalledWith(runEventsChannel(runId));
+    expect(runEventsChannel(runId)).toBe(`${RUN_EVENTS_CHANNEL_PREFIX}${runId}`);
   });
 
   it('unsubscribes and ends response on run-finished event', async () => {
