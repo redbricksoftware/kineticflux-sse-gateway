@@ -14,7 +14,8 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "paths": {
-      "@kineticflux/shared-dto/network": ["./node_modules/@kineticflux/shared-dto/dist/network/index.d.ts"]
+      "@kineticflux/shared-dto/network": ["./node_modules/@kineticflux/shared-dto/dist/network/index.d.ts"],
+      "@kineticflux/shared-dto/run-events": ["./node_modules/@kineticflux/shared-dto/dist/run-events/index.d.ts"]
     }
   }
 }
