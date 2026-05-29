@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import type { Response } from 'express';
-import type Redis from 'ioredis';
+import type { Redis } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
 import { runEventsChannel } from '../constants.js';
 
