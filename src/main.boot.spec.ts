@@ -1,4 +1,9 @@
-import { validateSvcInternalUrl, requireCorsOrigins, validateJwtSecret } from './bootValidation.js';
+import {
+  validateSvcInternalUrl,
+  requireCorsOrigins,
+  validateJwtSecret,
+  validateSvcInternalToken,
+} from './bootValidation.js';
 
 describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('allows any value in development', () => {
@@ -29,6 +34,20 @@ describe('validateJwtSecret (MEDIUM-3)', () => {
   });
   it('allows a present secret in production', () => {
     expect(() => validateJwtSecret('s3cret', 'production')).not.toThrow();
+  });
+});
+
+describe('validateSvcInternalToken (CRIT-G1: run-ownership check needs the internal token)', () => {
+  it('allows a missing token in development', () => {
+    expect(() => validateSvcInternalToken(undefined, 'development')).not.toThrow();
+  });
+  it('rejects a missing/blank token outside development', () => {
+    expect(() => validateSvcInternalToken(undefined, 'production')).toThrow(/SVC_INTERNAL_TOKEN/);
+    expect(() => validateSvcInternalToken('', 'production')).toThrow(/SVC_INTERNAL_TOKEN/);
+    expect(() => validateSvcInternalToken('   ', 'production')).toThrow(/SVC_INTERNAL_TOKEN/);
+  });
+  it('allows a present token outside development', () => {
+    expect(() => validateSvcInternalToken('an-internal-token', 'production')).not.toThrow();
   });
 });
 

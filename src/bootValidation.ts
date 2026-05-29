@@ -33,6 +33,24 @@ export function validateJwtSecret(
 }
 
 /**
+ * Requires SVC_INTERNAL_TOKEN outside development. The gateway uses it to call
+ * svc's internal run-ownership endpoint (`GET /internal/runs/:id/owner`) to gate
+ * SSE subscriptions by run↔org ownership (security audit CRIT-G1). With no token
+ * the run-ownership check fails closed (every subscription 403s), so a missing
+ * token in a real deployment is a misconfiguration that must fail boot rather
+ * than silently break streaming. Local dev may run without it.
+ */
+export function validateSvcInternalToken(
+  token: string | undefined,
+  nodeEnv = process.env.NODE_ENV,
+): void {
+  if (nodeEnv === 'development') return;
+  if (!token || token.trim().length === 0) {
+    throw new Error('SVC_INTERNAL_TOKEN is required outside development (run-ownership check)');
+  }
+}
+
+/**
  * Parses + requires CORS_ALLOWED_ORIGINS outside development. Returns the
  * trimmed, non-empty origin list (empty in dev). No '*' reflection.
  */

@@ -5,6 +5,7 @@ import { Redis } from 'ioredis';
 import { HealthController } from './health/health.controller.js';
 import { TokenValidatorService } from './auth/tokenValidator.service.js';
 import { SseFanoutService, SUBSCRIBER_REDIS, COMMAND_REDIS } from './sse/sseFanout.service.js';
+import { RunOwnershipService } from './sse/runOwnership.service.js';
 import { SseFanoutController } from './sse/sseFanout.controller.js';
 
 @Module({
@@ -16,6 +17,7 @@ import { SseFanoutController } from './sse/sseFanout.controller.js';
   providers: [
     TokenValidatorService,
     SseFanoutService,
+    RunOwnershipService,
     {
       provide: SUBSCRIBER_REDIS,
       useFactory: () => {
