@@ -221,3 +221,101 @@ describe('SseFanoutService', () => {
     expect(JSON.stringify(loggedArgs)).not.toContain('not-json{');
   });
 });
+
+describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reaping)', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+    delete process.env.SSE_HEARTBEAT_MS;
+    delete process.env.SSE_IDLE_TIMEOUT_MS;
+  });
+
+  it('writes a periodic SSE comment heartbeat frame on the heartbeat interval', async () => {
+    process.env.SSE_HEARTBEAT_MS = '15000';
+    const { service } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-hb', 'org-abc', res);
+
+    // No heartbeat written before the interval elapses.
+    expect((res._written as string[]).some((f) => f.startsWith(':'))).toBe(false);
+
+    jest.advanceTimersByTime(15000);
+    expect((res._written as string[]).some((f) => f === ': heartbeat\n\n')).toBe(true);
+
+    // Fires again on the next tick (it is an interval, not a one-shot).
+    const countAfterFirst = (res._written as string[]).filter((f) => f === ': heartbeat\n\n').length;
+    jest.advanceTimersByTime(15000);
+    const countAfterSecond = (res._written as string[]).filter((f) => f === ': heartbeat\n\n').length;
+    expect(countAfterSecond).toBe(countAfterFirst + 1);
+  });
+
+  it('clears the heartbeat interval on cleanup (no writes after client close)', async () => {
+    const clearIntervalSpy = jest.spyOn(global, 'clearInterval');
+    const { service } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-hb2', 'org-abc', res);
+
+    res.emit('close'); // client disconnects → cleanup
+    await Promise.resolve();
+
+    expect(clearIntervalSpy).toHaveBeenCalled();
+
+    // No heartbeat is written after cleanup even when the interval would have fired.
+    const before = (res._written as string[]).length;
+    jest.advanceTimersByTime(60000);
+    expect((res._written as string[]).length).toBe(before);
+  });
+
+  it('reaps an idle connection after the idle timeout (cleanup + decr)', async () => {
+    process.env.SSE_IDLE_TIMEOUT_MS = '600000'; // 10 min
+    const { service, subscriber, command } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-idle', 'org-abc', res);
+
+    jest.advanceTimersByTime(600000);
+    await Promise.resolve();
+
+    expect(subscriber.unsubscribe).toHaveBeenCalledWith('kf:run:run-idle');
+    expect(command.decr).toHaveBeenCalledWith('sse:conn:org-abc');
+    expect(res.end).toHaveBeenCalled();
+  });
+
+  it('an incoming run event resets the idle timer (active connection is not reaped)', async () => {
+    process.env.SSE_IDLE_TIMEOUT_MS = '600000';
+    const { service, subscriber } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-active', 'org-abc', res);
+
+    // Just before the deadline, a run event arrives → resets the idle timer.
+    jest.advanceTimersByTime(599000);
+    subscriber.emit(
+      'message',
+      'kf:run:run-active',
+      JSON.stringify({ type: 'vertex-started', runId: 'run-active' }),
+    );
+
+    // Advancing past the *original* deadline must NOT reap (timer was reset).
+    jest.advanceTimersByTime(2000);
+    await Promise.resolve();
+    expect(res.end).not.toHaveBeenCalled();
+
+    // But a full idle window with no events does reap.
+    jest.advanceTimersByTime(600000);
+    await Promise.resolve();
+    expect(subscriber.unsubscribe).toHaveBeenCalledWith('kf:run:run-active');
+  });
+
+  it('clears the idle timer on cleanup', async () => {
+    const clearTimeoutSpy = jest.spyOn(global, 'clearTimeout');
+    const { service } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-ct', 'org-abc', res);
+
+    res.emit('close');
+    await Promise.resolve();
+    expect(clearTimeoutSpy).toHaveBeenCalled();
+  });
+});
