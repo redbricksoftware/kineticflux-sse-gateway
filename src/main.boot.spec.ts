@@ -1,4 +1,4 @@
-import { validateSvcInternalUrl, requireCorsOrigins } from './bootValidation';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtSecret } from './bootValidation';
 
 describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('allows any value in development', () => {
@@ -16,6 +16,19 @@ describe('validateSvcInternalUrl (HIGH-3)', () => {
   });
   it('allows an https internal/cluster host (incl. private IP) in production', () => {
     expect(() => validateSvcInternalUrl('https://svc.svc.cluster.local:3000', 'production')).not.toThrow();
+  });
+});
+
+describe('validateJwtSecret (MEDIUM-3)', () => {
+  it('allows a missing secret in development', () => {
+    expect(() => validateJwtSecret(undefined, 'development')).not.toThrow();
+  });
+  it('rejects a missing secret in production', () => {
+    expect(() => validateJwtSecret(undefined, 'production')).toThrow(/JWT_SECRET/);
+    expect(() => validateJwtSecret('', 'production')).toThrow(/JWT_SECRET/);
+  });
+  it('allows a present secret in production', () => {
+    expect(() => validateJwtSecret('s3cret', 'production')).not.toThrow();
   });
 });
 

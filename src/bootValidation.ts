@@ -19,6 +19,20 @@ export function validateSvcInternalUrl(
 }
 
 /**
+ * Requires JWT_SECRET outside development. The gateway verifies access tokens
+ * locally with this HMAC key (the same `JWT_SECRET` svc signs them with), so a
+ * missing/empty secret must fail boot rather than silently accepting unsigned
+ * tokens. Local dev may run without it (no real tokens to verify).
+ */
+export function validateJwtSecret(
+  secret: string | undefined,
+  nodeEnv = process.env.NODE_ENV,
+): void {
+  if (nodeEnv === 'development') return;
+  if (!secret) throw new Error('JWT_SECRET is required outside development');
+}
+
+/**
  * Parses + requires CORS_ALLOWED_ORIGINS outside development. Returns the
  * trimmed, non-empty origin list (empty in dev). No '*' reflection.
  */

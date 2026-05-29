@@ -1,48 +1,57 @@
+import { JwtService } from '@nestjs/jwt';
 import { UnauthorizedException } from '@nestjs/common';
-import axios from 'axios';
 import { TokenValidatorService } from './tokenValidator.service';
 
-jest.mock('axios');
-const mockedAxios = axios as jest.Mocked<typeof axios>;
+const SECRET = 'test-secret';
 
-describe('TokenValidatorService', () => {
-  let service: TokenValidatorService;
+describe('TokenValidatorService (local JWT verify, MEDIUM-3)', () => {
+  const jwt = new JwtService({ secret: SECRET });
+  const service = new TokenValidatorService(jwt);
 
-  beforeEach(() => {
-    service = new TokenValidatorService();
-    jest.clearAllMocks();
-  });
+  const sign = (payload: object) => jwt.signAsync(payload, { secret: SECRET });
 
-  it('returns user profile on valid token', async () => {
-    mockedAxios.get.mockResolvedValueOnce({
-      data: { userId: 'user-1', organizationId: 'org-1' },
+  it('verifies locally and returns userId + org memberships from userPermissions', async () => {
+    const token = await sign({
+      sub: 'user-1',
+      userPermissions: [
+        { organizationId: 'org-1', permissions: [] },
+        { organizationId: 'org-2', permissions: [] },
+        { organizationId: null, permissions: [] }, // platform bucket — filtered out
+      ],
     });
 
-    const result = await service.validate('Bearer valid-token');
-
-    expect(result).toEqual({ userId: 'user-1', organizationId: 'org-1' });
-    expect(mockedAxios.get).toHaveBeenCalledWith(
-      expect.stringContaining('/auth/profile'),
-      expect.objectContaining({ headers: { Authorization: 'Bearer valid-token' }, timeout: 5000 }),
-    );
+    await expect(service.validate(`Bearer ${token}`)).resolves.toEqual({
+      userId: 'user-1',
+      organizationIds: ['org-1', 'org-2'],
+    });
   });
 
-  it('throws UnauthorizedException on 401 from svc', async () => {
-    const error = Object.assign(new Error('Request failed with status code 401'), { response: { status: 401 } });
-    mockedAxios.get.mockRejectedValueOnce(error);
-
-    await expect(service.validate('Bearer bad-token')).rejects.toThrow(UnauthorizedException);
+  it('returns empty organizationIds when the token carries no memberships', async () => {
+    const token = await sign({ sub: 'user-1', userPermissions: [] });
+    await expect(service.validate(`Bearer ${token}`)).resolves.toEqual({
+      userId: 'user-1',
+      organizationIds: [],
+    });
   });
 
-  it('throws UnauthorizedException on network error', async () => {
-    mockedAxios.get.mockRejectedValueOnce(new Error('ECONNREFUSED'));
-
-    await expect(service.validate('Bearer some-token')).rejects.toThrow(UnauthorizedException);
+  it('rejects a token signed with a different secret', async () => {
+    const other = new JwtService({ secret: 'other-secret' });
+    const token = await other.signAsync({ sub: 'user-1' }, { secret: 'other-secret' });
+    await expect(service.validate(`Bearer ${token}`)).rejects.toBeInstanceOf(UnauthorizedException);
   });
 
-  it('rejects a non-Bearer Authorization header before any HTTP call (HIGH-3)', async () => {
+  it('rejects an expired token', async () => {
+    const token = await jwt.signAsync({ sub: 'user-1' }, { secret: SECRET, expiresIn: '-1s' });
+    await expect(service.validate(`Bearer ${token}`)).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it('rejects a token with no subject', async () => {
+    const token = await sign({ userPermissions: [{ organizationId: 'org-1', permissions: [] }] });
+    await expect(service.validate(`Bearer ${token}`)).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it('rejects a non-Bearer Authorization header before verifying (HIGH-3)', async () => {
     await expect(service.validate('Basic abc')).rejects.toBeInstanceOf(UnauthorizedException);
     await expect(service.validate('Bearer bad\r\ninjected')).rejects.toBeInstanceOf(UnauthorizedException);
-    expect(mockedAxios.get).not.toHaveBeenCalled();
   });
 });

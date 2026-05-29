@@ -3,11 +3,12 @@ import helmet from 'helmet';
 import { json } from 'express';
 import { KFLogger } from '@kineticflux/logger';
 import { AppModule } from './app.module';
-import { validateSvcInternalUrl, requireCorsOrigins } from './bootValidation';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtSecret } from './bootValidation';
 import { GlobalExceptionFilter } from './httpException.filter';
 
 async function bootstrap(): Promise<void> {
   validateSvcInternalUrl(process.env.SVC_INTERNAL_URL);
+  validateJwtSecret(process.env.JWT_SECRET);
 
   const isDev = process.env.NODE_ENV === 'development';
   const origins = requireCorsOrigins(process.env.CORS_ALLOWED_ORIGINS);

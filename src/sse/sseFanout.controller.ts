@@ -15,8 +15,8 @@ export class SseFanoutController {
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
-    const user = (req as any).user as { userId: string; organizationId: string };
-    if (user.organizationId !== orgId) throw new ForbiddenException();
+    const user = (req as any).user as { userId: string; organizationIds: string[] };
+    if (!user.organizationIds.includes(orgId)) throw new ForbiddenException();
     await this.fanout.subscribe(flowRunId, orgId, res);
   }
 }
