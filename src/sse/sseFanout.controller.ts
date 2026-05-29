@@ -1,7 +1,7 @@
 import { Controller, ForbiddenException, Get, Param, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
-import { SseAuthGuard } from '../auth/auth.guard';
-import { SseFanoutService } from './sseFanout.service';
+import { SseAuthGuard } from '../auth/auth.guard.js';
+import { SseFanoutService } from './sseFanout.service.js';
 
 @Controller('organizations/:orgId/runs/:flowRunId/events')
 @UseGuards(SseAuthGuard)

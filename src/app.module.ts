@@ -1,11 +1,11 @@
 import { Module } from '@nestjs/common';
 import { JwtModule } from '@nestjs/jwt';
 import { KFLoggerModule } from '@kineticflux/logger';
-import Redis from 'ioredis';
-import { HealthController } from './health/health.controller';
-import { TokenValidatorService } from './auth/tokenValidator.service';
-import { SseFanoutService, SUBSCRIBER_REDIS, COMMAND_REDIS } from './sse/sseFanout.service';
-import { SseFanoutController } from './sse/sseFanout.controller';
+import { Redis } from 'ioredis';
+import { HealthController } from './health/health.controller.js';
+import { TokenValidatorService } from './auth/tokenValidator.service.js';
+import { SseFanoutService, SUBSCRIBER_REDIS, COMMAND_REDIS } from './sse/sseFanout.service.js';
+import { SseFanoutController } from './sse/sseFanout.controller.js';
 
 @Module({
   imports: [

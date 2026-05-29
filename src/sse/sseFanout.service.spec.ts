@@ -1,8 +1,8 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { EventEmitter } from 'events';
 import { KFLogger } from '@kineticflux/logger';
-import { SseFanoutService, SUBSCRIBER_REDIS, COMMAND_REDIS } from './sseFanout.service';
-import { runEventsChannel, RUN_EVENTS_CHANNEL_PREFIX } from '../constants';
+import { SseFanoutService, SUBSCRIBER_REDIS, COMMAND_REDIS } from './sseFanout.service.js';
+import { runEventsChannel, RUN_EVENTS_CHANNEL_PREFIX } from '../constants.js';
 
 function makeRes() {
   const written: string[] = [];

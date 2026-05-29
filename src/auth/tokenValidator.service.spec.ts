@@ -1,6 +1,6 @@
 import { JwtService } from '@nestjs/jwt';
 import { UnauthorizedException } from '@nestjs/common';
-import { TokenValidatorService } from './tokenValidator.service';
+import { TokenValidatorService } from './tokenValidator.service.js';
 
 const SECRET = 'test-secret';
 

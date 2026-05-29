@@ -1,6 +1,6 @@
 import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
-import { SseAuthGuard } from './auth.guard';
-import { TokenValidatorService, ValidatedUser } from './tokenValidator.service';
+import { SseAuthGuard } from './auth.guard.js';
+import { TokenValidatorService, ValidatedUser } from './tokenValidator.service.js';
 
 const makeCtx = (headers: Record<string, string | undefined>): ExecutionContext => {
   const req: Record<string, unknown> = { headers };
