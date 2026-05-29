@@ -1,4 +1,4 @@
-import { validateSvcInternalUrl, requireCorsOrigins, validateJwtSecret } from './bootValidation';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtSecret } from './bootValidation.js';
 
 describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('allows any value in development', () => {

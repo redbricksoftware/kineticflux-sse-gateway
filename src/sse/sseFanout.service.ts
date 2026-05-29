@@ -2,7 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import type { Response } from 'express';
 import type Redis from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
-import { runEventsChannel } from '../constants';
+import { runEventsChannel } from '../constants.js';
 
 export const SUBSCRIBER_REDIS = 'SUBSCRIBER_REDIS';
 /** Separate Redis connection for INCR/DECR — a connection in subscribe mode cannot issue normal commands. */

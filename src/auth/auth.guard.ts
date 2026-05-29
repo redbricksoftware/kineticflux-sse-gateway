@@ -1,5 +1,5 @@
 import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
-import { TokenValidatorService } from './tokenValidator.service';
+import { TokenValidatorService } from './tokenValidator.service.js';
 
 @Injectable()
 export class SseAuthGuard implements CanActivate {
