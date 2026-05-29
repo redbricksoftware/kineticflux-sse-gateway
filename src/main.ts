@@ -26,7 +26,7 @@ async function bootstrap(): Promise<void> {
   app.use(json({ limit: '16kb' })); // SSE is GET-only; defence-in-depth
   app.useGlobalFilters(new GlobalExceptionFilter());
 
-  const port = process.env.SSE_GATEWAY_PORT ?? 3002;
+  const port = process.env.SSE_GATEWAY_PORT ?? 3003;
   await app.listen(port);
   logger.log(`sse-gateway listening on :${port}`);
 }
