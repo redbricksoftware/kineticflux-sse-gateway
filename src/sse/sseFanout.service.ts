@@ -47,13 +47,12 @@ export class SseFanoutService {
 
     const channel = runEventsChannel(runId);
     let cleaned = false;
-    let heartbeat: ReturnType<typeof setInterval> | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = (): void => {
       if (cleaned) return;
       cleaned = true;
-      if (heartbeat) clearInterval(heartbeat);
+      clearInterval(heartbeat);
       if (idleTimer) clearTimeout(idleTimer);
       this.subscriber.removeListener('message', handler);
       void this.subscriber.unsubscribe(channel);
@@ -92,7 +91,7 @@ export class SseFanoutService {
 
     // Heartbeat keeps the connection observable; a comment frame (`:` prefix) is
     // ignored by EventSource but proves liveness to the client and proxies.
-    heartbeat = setInterval(() => {
+    const heartbeat: ReturnType<typeof setInterval> = setInterval(() => {
       if (!res.writableEnded) res.write(': heartbeat\n\n');
     }, this.heartbeatMs);
     resetIdleTimer();
