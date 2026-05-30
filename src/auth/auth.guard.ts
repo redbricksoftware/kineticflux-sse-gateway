@@ -1,13 +1,17 @@
 import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
-import { TokenValidatorService } from './tokenValidator.service.js';
+import type { Request } from 'express';
+import { TokenValidatorService, type ValidatedUser } from './tokenValidator.service.js';
+
+/** The Express request after this guard runs: it attaches the validated user. */
+type AuthenticatedRequest = Request & { user?: ValidatedUser };
 
 @Injectable()
 export class SseAuthGuard implements CanActivate {
   constructor(private readonly validator: TokenValidatorService) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    const req = context.switchToHttp().getRequest();
-    const auth = req.headers['authorization'];
+    const req = context.switchToHttp().getRequest<AuthenticatedRequest>();
+    const auth = req.headers.authorization;
     if (!auth) throw new UnauthorizedException();
     req.user = await this.validator.validate(auth);
     return true;

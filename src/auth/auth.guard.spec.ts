@@ -2,43 +2,51 @@ import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
 import { SseAuthGuard } from './auth.guard.js';
 import { TokenValidatorService, ValidatedUser } from './tokenValidator.service.js';
 
-const makeCtx = (headers: Record<string, string | undefined>): ExecutionContext => {
-  const req: Record<string, unknown> = { headers };
-  return {
+interface RequestWithUser {
+  headers: Record<string, string | undefined>;
+  user?: ValidatedUser;
+}
+
+const makeCtx = (headers: Record<string, string | undefined>): { ctx: ExecutionContext; req: RequestWithUser } => {
+  const req: RequestWithUser = { headers };
+  const ctx = {
     switchToHttp: () => ({ getRequest: () => req }),
   } as unknown as ExecutionContext;
+  return { ctx, req };
 };
 
 describe('SseAuthGuard', () => {
   let guard: SseAuthGuard;
-  let validator: jest.Mocked<TokenValidatorService>;
+  let validate: jest.Mock<Promise<ValidatedUser>, [authHeader: string]>;
+  let validator: TokenValidatorService;
 
   beforeEach(() => {
-    validator = { validate: jest.fn() } as unknown as jest.Mocked<TokenValidatorService>;
+    validate = jest.fn<Promise<ValidatedUser>, [authHeader: string]>();
+    validator = { validate } as unknown as TokenValidatorService;
     guard = new SseAuthGuard(validator);
   });
 
   it('returns true and sets req.user on valid token', async () => {
     const user: ValidatedUser = { userId: 'user-1', organizationIds: ['org-1'] };
-    validator.validate.mockResolvedValueOnce(user);
+    validate.mockResolvedValueOnce(user);
 
-    const ctx = makeCtx({ authorization: 'Bearer valid-token' });
+    const { ctx, req } = makeCtx({ authorization: 'Bearer valid-token' });
     const result = await guard.canActivate(ctx);
 
     expect(result).toBe(true);
-    expect(ctx.switchToHttp().getRequest().user).toEqual(user);
-    expect(validator.validate).toHaveBeenCalledWith('Bearer valid-token');
+    expect(req.user).toEqual(user);
+    expect(validate).toHaveBeenCalledWith('Bearer valid-token');
   });
 
   it('throws UnauthorizedException when no auth header', async () => {
-    const ctx = makeCtx({});
+    const { ctx } = makeCtx({});
     await expect(guard.canActivate(ctx)).rejects.toThrow(UnauthorizedException);
-    expect(validator.validate).not.toHaveBeenCalled();
+    expect(validate).not.toHaveBeenCalled();
   });
 
   it('propagates UnauthorizedException from validator', async () => {
-    validator.validate.mockRejectedValueOnce(new UnauthorizedException());
-    const ctx = makeCtx({ authorization: 'Bearer bad-token' });
+    validate.mockRejectedValueOnce(new UnauthorizedException());
+    const { ctx } = makeCtx({ authorization: 'Bearer bad-token' });
     await expect(guard.canActivate(ctx)).rejects.toThrow(UnauthorizedException);
   });
 });
