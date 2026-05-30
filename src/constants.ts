@@ -5,7 +5,4 @@
  * cannot drift (audit MEDIUM-4 cross-package). Re-exported here to keep the
  * existing local import sites stable.
  */
-export {
-  RUN_EVENTS_CHANNEL_PREFIX,
-  runEventsChannel,
-} from '@kineticflux/shared-dto/run-events';
+export { RUN_EVENTS_CHANNEL_PREFIX, runEventsChannel } from '@kineticflux/shared-dto/run-events';

@@ -22,10 +22,7 @@ describe('SseFanoutController (CRIT-G1: run↔org ownership gate)', () => {
   beforeEach(() => {
     fanout = { subscribe: jest.fn().mockResolvedValue(undefined) };
     ownership = { getRunOrg: jest.fn() };
-    controller = new SseFanoutController(
-      fanout as unknown as SseFanoutService,
-      ownership as unknown as RunOwnershipService,
-    );
+    controller = new SseFanoutController(fanout as unknown as SseFanoutService, ownership as unknown as RunOwnershipService);
   });
 
   it('rejects when the user is not a member of the URL org (existing membership check)', async () => {

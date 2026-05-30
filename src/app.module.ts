@@ -9,10 +9,7 @@ import { RunOwnershipService } from './sse/runOwnership.service.js';
 import { SseFanoutController } from './sse/sseFanout.controller.js';
 
 @Module({
-  imports: [
-    KFLoggerModule.forRoot({ service: 'sse-gateway' }),
-    JwtModule.register({ secret: process.env.JWT_SECRET }),
-  ],
+  imports: [KFLoggerModule.forRoot({ service: 'sse-gateway' }), JwtModule.register({ secret: process.env.JWT_SECRET })],
   controllers: [HealthController, SseFanoutController],
   providers: [
     TokenValidatorService,

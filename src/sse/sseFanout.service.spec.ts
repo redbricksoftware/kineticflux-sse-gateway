@@ -13,7 +13,9 @@ function makeRes() {
     setHeader: jest.fn(),
     flushHeaders: jest.fn(),
     write: jest.fn((chunk: string) => written.push(chunk)),
-    end: jest.fn(() => { obj.writableEnded = true; }),
+    end: jest.fn(() => {
+      obj.writableEnded = true;
+    }),
     on: (event: string, cb: (...args: any[]) => void) => emitter.on(event, cb),
     emit: (event: string, ...args: any[]) => emitter.emit(event, ...args),
     _written: written,
@@ -55,28 +57,21 @@ function makeLogger() {
   return { log: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() } as any;
 }
 
-async function buildService(overrides?: {
-  subscriber?: any;
-  command?: any;
-  logger?: any;
-}): Promise<{ service: SseFanoutService; subscriber: any; command: any; logger: any }> {
+async function buildService(overrides?: { subscriber?: any; command?: any; logger?: any }): Promise<{ service: SseFanoutService; subscriber: any; command: any; logger: any }> {
   const subscriber = overrides?.subscriber ?? makeRedis();
   const command = overrides?.command ?? makeCommandRedis();
   const logger = overrides?.logger ?? makeLogger();
   const module: TestingModule = await Test.createTestingModule({
-    providers: [
-      SseFanoutService,
-      { provide: SUBSCRIBER_REDIS, useValue: subscriber },
-      { provide: COMMAND_REDIS, useValue: command },
-      { provide: KFLogger, useValue: logger },
-    ],
+    providers: [SseFanoutService, { provide: SUBSCRIBER_REDIS, useValue: subscriber }, { provide: COMMAND_REDIS, useValue: command }, { provide: KFLogger, useValue: logger }],
   }).compile();
   return { service: module.get(SseFanoutService), subscriber, command, logger };
 }
 
 /** Flush microtasks so the awaited incr/expire complete and the message handler registers. */
 function flush(): Promise<void> {
-  return Promise.resolve().then(() => Promise.resolve()).then(() => Promise.resolve());
+  return Promise.resolve()
+    .then(() => Promise.resolve())
+    .then(() => Promise.resolve());
 }
 
 describe('SseFanoutService', () => {
@@ -212,10 +207,13 @@ describe('SseFanoutService', () => {
     sub3.emit('message', 'kf:run:run-bad', JSON.stringify({ type: 'run-finished', runId: 'run-bad' }));
     await promise;
 
-    expect(logger.warn).toHaveBeenCalledWith('Unparseable SSE message', expect.objectContaining({
-      channel: 'kf:run:run-bad',
-      byteLength: 'not-json{'.length,
-    }));
+    expect(logger.warn).toHaveBeenCalledWith(
+      'Unparseable SSE message',
+      expect.objectContaining({
+        channel: 'kf:run:run-bad',
+        byteLength: 'not-json{'.length,
+      }),
+    );
     // raw body never logged
     const loggedArgs = logger.warn.mock.calls.flat();
     expect(JSON.stringify(loggedArgs)).not.toContain('not-json{');
@@ -291,11 +289,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
 
     // Just before the deadline, a run event arrives → resets the idle timer.
     jest.advanceTimersByTime(599000);
-    subscriber.emit(
-      'message',
-      'kf:run:run-active',
-      JSON.stringify({ type: 'vertex-started', runId: 'run-active' }),
-    );
+    subscriber.emit('message', 'kf:run:run-active', JSON.stringify({ type: 'vertex-started', runId: 'run-active' }));
 
     // Advancing past the *original* deadline must NOT reap (timer was reset).
     jest.advanceTimersByTime(2000);

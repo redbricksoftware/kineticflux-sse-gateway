@@ -9,10 +9,7 @@ import { assertPublicUrlSync } from '@kineticflux/shared-dto/network';
  * scheme + parse + loopback guarantees (the sync variant does not resolve DNS,
  * so RFC-1918 hostnames pass). Local dev keeps `http://localhost`.
  */
-export function validateSvcInternalUrl(
-  rawUrl: string | undefined,
-  nodeEnv = process.env.NODE_ENV,
-): void {
+export function validateSvcInternalUrl(rawUrl: string | undefined, nodeEnv = process.env.NODE_ENV): void {
   if (nodeEnv === 'development') return; // local dev keeps http://localhost
   if (!rawUrl) throw new Error('SVC_INTERNAL_URL is required outside development');
   assertPublicUrlSync(rawUrl, 'SVC_INTERNAL_URL', { allowedSchemes: new Set(['https:']) });
@@ -24,10 +21,7 @@ export function validateSvcInternalUrl(
  * missing/empty secret must fail boot rather than silently accepting unsigned
  * tokens. Local dev may run without it (no real tokens to verify).
  */
-export function validateJwtSecret(
-  secret: string | undefined,
-  nodeEnv = process.env.NODE_ENV,
-): void {
+export function validateJwtSecret(secret: string | undefined, nodeEnv = process.env.NODE_ENV): void {
   if (nodeEnv === 'development') return;
   if (!secret) throw new Error('JWT_SECRET is required outside development');
 }
@@ -40,10 +34,7 @@ export function validateJwtSecret(
  * token in a real deployment is a misconfiguration that must fail boot rather
  * than silently break streaming. Local dev may run without it.
  */
-export function validateSvcInternalToken(
-  token: string | undefined,
-  nodeEnv = process.env.NODE_ENV,
-): void {
+export function validateSvcInternalToken(token: string | undefined, nodeEnv = process.env.NODE_ENV): void {
   if (nodeEnv === 'development') return;
   if (!token || token.trim().length === 0) {
     throw new Error('SVC_INTERNAL_TOKEN is required outside development (run-ownership check)');
@@ -54,11 +45,11 @@ export function validateSvcInternalToken(
  * Parses + requires CORS_ALLOWED_ORIGINS outside development. Returns the
  * trimmed, non-empty origin list (empty in dev). No '*' reflection.
  */
-export function requireCorsOrigins(
-  raw: string | undefined,
-  nodeEnv = process.env.NODE_ENV,
-): string[] {
-  const origins = (raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+export function requireCorsOrigins(raw: string | undefined, nodeEnv = process.env.NODE_ENV): string[] {
+  const origins = (raw ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
   if (nodeEnv !== 'development' && origins.length === 0) {
     throw new Error('CORS_ALLOWED_ORIGINS must be set outside development');
   }

@@ -37,9 +37,7 @@ export class TokenValidatorService {
     // The access token carries one userPermissions entry per org the user has an
     // active membership in. NULL organizationId is the platform-level bucket and
     // never matches a real org route param, so it is filtered out.
-    const organizationIds = (payload.userPermissions ?? [])
-      .map((e) => e.organizationId)
-      .filter((id): id is string => typeof id === 'string' && id.length > 0);
+    const organizationIds = (payload.userPermissions ?? []).map((e) => e.organizationId).filter((id): id is string => typeof id === 'string' && id.length > 0);
 
     return { userId, organizationIds };
   }

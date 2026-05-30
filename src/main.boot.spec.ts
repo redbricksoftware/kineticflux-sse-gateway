@@ -1,9 +1,4 @@
-import {
-  validateSvcInternalUrl,
-  requireCorsOrigins,
-  validateJwtSecret,
-  validateSvcInternalToken,
-} from './bootValidation.js';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtSecret, validateSvcInternalToken } from './bootValidation.js';
 
 describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('allows any value in development', () => {
@@ -56,9 +51,7 @@ describe('requireCorsOrigins (HIGH-2)', () => {
     expect(() => requireCorsOrigins('', 'production')).toThrow(/CORS_ALLOWED_ORIGINS/);
   });
   it('parses a comma-separated allowlist in production', () => {
-    expect(requireCorsOrigins('https://app.kineticflux.com', 'production')).toEqual([
-      'https://app.kineticflux.com',
-    ]);
+    expect(requireCorsOrigins('https://app.kineticflux.com', 'production')).toEqual(['https://app.kineticflux.com']);
   });
   it('returns empty list in development without throwing', () => {
     expect(requireCorsOrigins('', 'development')).toEqual([]);

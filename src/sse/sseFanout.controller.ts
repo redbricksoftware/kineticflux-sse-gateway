@@ -13,12 +13,7 @@ export class SseFanoutController {
   ) {}
 
   @Get()
-  async stream(
-    @Param('orgId', new ParseUUIDPipe()) orgId: string,
-    @Param('flowRunId', new ParseUUIDPipe()) flowRunId: string,
-    @Req() req: Request,
-    @Res() res: Response,
-  ): Promise<void> {
+  async stream(@Param('orgId', new ParseUUIDPipe()) orgId: string, @Param('flowRunId', new ParseUUIDPipe()) flowRunId: string, @Req() req: Request, @Res() res: Response): Promise<void> {
     const user = (req as { user?: { userId: string; organizationIds: string[] } }).user;
     // 1. User↔org binding: caller must be a member of the URL org.
     if (!user || !user.organizationIds.includes(orgId)) throw new ForbiddenException();
