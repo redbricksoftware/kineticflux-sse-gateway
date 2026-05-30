@@ -1,9 +1,27 @@
 import { createHmac } from 'crypto';
+import type { KFLogger } from '@kineticflux/logger';
 import { RunOwnershipService } from './runOwnership.service.js';
 
-function makeLogger() {
-  return { log: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() } as any;
+/** Jest-mocked subset of KFLogger the service touches (warn/error). */
+interface LoggerMock {
+  log: jest.Mock;
+  info: jest.Mock;
+  warn: jest.Mock;
+  error: jest.Mock;
+  debug: jest.Mock;
 }
+
+function makeLogger(): LoggerMock {
+  return { log: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
+}
+
+/** Minimal Response shape the service reads off a fetch result. */
+interface MockResponse {
+  ok: boolean;
+  status: number;
+  json: () => Promise<unknown>;
+}
+type FetchMock = jest.Mock<Promise<MockResponse>, [url: string, init: { method: string; headers: Record<string, string>; signal: AbortSignal }]>;
 
 const ORG = '11111111-1111-1111-1111-111111111111';
 const RUN = '33333333-3333-3333-3333-333333333333';
@@ -11,33 +29,33 @@ const TOKEN = 'super-internal-token';
 const BASE = 'https://svc.internal:3000';
 
 describe('RunOwnershipService', () => {
-  let logger: ReturnType<typeof makeLogger>;
+  let logger: LoggerMock;
   let service: RunOwnershipService;
-  let fetchMock: jest.Mock;
+  let fetchMock: FetchMock;
 
   beforeEach(() => {
     logger = makeLogger();
     process.env.SVC_INTERNAL_URL = BASE;
     process.env.SVC_INTERNAL_TOKEN = TOKEN;
-    fetchMock = jest.fn();
-    (globalThis as any).fetch = fetchMock;
-    service = new RunOwnershipService(logger);
+    fetchMock = jest.fn() as FetchMock;
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    service = new RunOwnershipService(logger as unknown as KFLogger);
   });
 
   afterEach(() => {
     delete process.env.SVC_INTERNAL_URL;
     delete process.env.SVC_INTERNAL_TOKEN;
-    delete (globalThis as any).fetch;
+    (globalThis as { fetch?: typeof fetch }).fetch = undefined;
     jest.restoreAllMocks();
   });
 
   it('returns the organizationId from a 200 response', async () => {
-    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ organizationId: ORG }) });
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
     await expect(service.getRunOrg(RUN)).resolves.toBe(ORG);
   });
 
   it('calls the /internal/runs/:id/owner path on SVC_INTERNAL_URL', async () => {
-    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ organizationId: ORG }) });
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
     await service.getRunOrg(RUN);
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe(`${BASE}/internal/runs/${RUN}/owner`);
@@ -45,10 +63,10 @@ describe('RunOwnershipService', () => {
   });
 
   it('sends a Bearer SVC_INTERNAL_TOKEN and a valid v1 HMAC signature', async () => {
-    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ organizationId: ORG }) });
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
     await service.getRunOrg(RUN);
     const init = fetchMock.mock.calls[0][1];
-    const headers = init.headers as Record<string, string>;
+    const headers = init.headers;
 
     expect(headers.Authorization).toBe(`Bearer ${TOKEN}`);
     const ts = headers['X-Internal-Timestamp'];
@@ -60,12 +78,12 @@ describe('RunOwnershipService', () => {
   });
 
   it('returns null on 404 (run not found)', async () => {
-    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: async () => ({}) });
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: () => Promise.resolve({}) });
     await expect(service.getRunOrg(RUN)).resolves.toBeNull();
   });
 
   it('fails closed (null) on a non-2xx response', async () => {
-    fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({}) });
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
     await expect(service.getRunOrg(RUN)).resolves.toBeNull();
   });
 
@@ -76,7 +94,7 @@ describe('RunOwnershipService', () => {
   });
 
   it('fails closed (null) when the body has no string organizationId', async () => {
-    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ organizationId: 123 }) });
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: 123 }) });
     await expect(service.getRunOrg(RUN)).resolves.toBeNull();
   });
 
@@ -90,11 +108,11 @@ describe('RunOwnershipService', () => {
 
   it('aborts the request after the configured timeout', async () => {
     process.env.SVC_INTERNAL_TIMEOUT_MS = '10';
-    const slowService = new RunOwnershipService(logger);
+    const slowService = new RunOwnershipService(logger as unknown as KFLogger);
     // Resolve only when the signal fires abort, mimicking fetch honoring AbortController.
     fetchMock.mockImplementationOnce(
-      (_url: string, init: { signal: AbortSignal }) =>
-        new Promise((_resolve, reject) => {
+      (_url, init) =>
+        new Promise<MockResponse>((_resolve, reject) => {
           init.signal.addEventListener('abort', () => reject(new Error('aborted')));
         }),
     );
