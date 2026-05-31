@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { EventEmitter } from 'events';
+import { EventEmitter } from 'node:events';
 import type { Response } from 'express';
 import { KFLogger } from '@kineticflux/logger';
 import { SseFanoutService, SUBSCRIBER_REDIS, COMMAND_REDIS } from './sseFanout.service.js';

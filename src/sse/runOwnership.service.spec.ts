@@ -1,4 +1,4 @@
-import { createHmac } from 'crypto';
+import { createHmac } from 'node:crypto';
 import type { KFLogger } from '@kineticflux/logger';
 import { RunOwnershipService } from './runOwnership.service.js';
 
