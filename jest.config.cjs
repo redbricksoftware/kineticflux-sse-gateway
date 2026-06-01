@@ -17,4 +17,10 @@ module.exports = {
   setupFilesAfterEnv: ['<rootDir>/../test-support/jest-esm-globals.ts'],
   collectCoverageFrom: ['**/*.(t|j)s'],
   coverageDirectory: '../coverage',
+  // Belt-and-suspenders: Jest 30 + --experimental-vm-modules on Node 25 keeps
+  // the process alive due to VM module sandbox context cleanup not completing
+  // within Jest's 1-second post-run grace period. No real leaked handles are
+  // present (--detectOpenHandles reports none). forceExit backstops that
+  // infrastructure timing without masking any real resource leaks.
+  forceExit: true,
 };
