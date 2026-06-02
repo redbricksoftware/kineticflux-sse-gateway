@@ -33,6 +33,7 @@ import { SERVICE_NAME } from './constants.js';
     SseFanoutService,
     RunOwnershipService,
     ...redisProviders,
+    // Registered solely for its onModuleDestroy hook (quits Redis on shutdown) — nothing injects it.
     {
       provide: RedisLifecycle,
       inject: [SUBSCRIBER_REDIS, COMMAND_REDIS],
