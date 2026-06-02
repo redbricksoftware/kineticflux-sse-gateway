@@ -13,10 +13,13 @@ import { SseFanoutController } from './sse/sseFanout.controller.js';
     KFLoggerModule.forRoot({ service: 'sse-gateway' }),
     JwtModule.register({
       // Verifies svc-issued ACCESS tokens. Secret MUST equal svc's JWT_ACCESS_SECRET
-      // (svc auth.module ACCESS_TOKEN_SECRET_INJECT). Dev default mirrors svc's
-      // 'dev-access-secret' so local SSE works without extra env. Refresh tokens use a
-      // DIFFERENT secret (JWT_REFRESH_SECRET) so they can never be replayed here.
-      secret: process.env.JWT_ACCESS_SECRET ?? 'dev-access-secret',
+      // (svc auth.module ACCESS_TOKEN_SECRET_INJECT). The 'dev-access-secret' default
+      // is applied ONLY in development (mirrors svc's dev value so local SSE works
+      // without extra env); prod/staging fall through to undefined, and
+      // validateJwtAccessSecret has already thrown before listen() in those envs.
+      // Refresh tokens use a DIFFERENT secret (JWT_REFRESH_SECRET) so they can never
+      // be replayed here.
+      secret: process.env.JWT_ACCESS_SECRET ?? (process.env.NODE_ENV === 'development' ? 'dev-access-secret' : undefined),
       verifyOptions: { algorithms: ['HS256'] }, // SEC-4: pin algorithm
     }),
   ],

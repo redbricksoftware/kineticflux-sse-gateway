@@ -22,7 +22,7 @@ export function validateSvcInternalUrl(rawUrl: string | undefined, nodeEnv = pro
  * must fail boot rather than silently rejecting every token. Local dev may run without
  * it (the gateway defaults to svc's 'dev-access-secret' dev value — see app.module.ts).
  */
-export function validateJwtSecret(secret: string | undefined, nodeEnv = process.env.NODE_ENV): void {
+export function validateJwtAccessSecret(secret: string | undefined, nodeEnv = process.env.NODE_ENV): void {
   if (nodeEnv === 'development') return;
   if (!secret) throw new Error('JWT_ACCESS_SECRET is required outside development');
 }
