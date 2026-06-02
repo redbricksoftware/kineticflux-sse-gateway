@@ -1,9 +1,10 @@
 {
   "name": "@kineticflux/sse-gateway",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "scripts": {
+    "hooks:install": "git config core.hooksPath .githooks",
     "build": "nest build",
     "start": "node dist/main.js",
     "start:dev": "NODE_ENV=development nest start --watch",
