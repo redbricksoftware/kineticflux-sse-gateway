@@ -73,22 +73,34 @@ export class RunOwnershipService {
       return null;
     }
 
-    // OWN-2: reject baseUrls that carry a path component — `new URL(path, base)`
-    // would silently discard it when path is absolute, leading to wrong origins.
-    if (new URL(baseUrl).pathname !== '/') {
-      this.logger.error('Run-ownership check misconfigured: SVC_INTERNAL_URL must not contain a path component', { baseUrl });
+    // OWN-2 (fail-closed): SVC_INTERNAL_URL must be a valid, path-less origin.
+    // `new URL(baseUrl)` throws a TypeError on a malformed value (e.g. no scheme);
+    // catch it so a misconfig resolves to null (controller → 403), not an uncaught
+    // rejection (controller → 500). A path component is also rejected because
+    // `new URL(path, base)` would silently discard it when path is absolute.
+    let parsed: URL;
+    try {
+      parsed = new URL(baseUrl);
+    } catch {
+      this.logger.error('Run-ownership check misconfigured: SVC_INTERNAL_URL is not a valid URL', { baseUrl });
+      return null;
+    }
+    if (parsed.pathname !== '/') {
+      this.logger.error('Run-ownership check misconfigured: SVC_INTERNAL_URL must not contain a path component', {
+        baseUrl,
+      });
       return null;
     }
 
     // OWN-1: check the in-memory cache before making a network call.
-    const now = Date.now();
     const cached = this.cache.get(flowRunId);
-    if (cached !== undefined && cached.expiresAt > now) {
+    if (cached !== undefined && cached.expiresAt > Date.now()) {
       return cached.org;
     }
 
     const path = `/internal/runs/${encodeURIComponent(flowRunId)}/owner`;
-    const url = new URL(path, baseUrl).toString();
+    // Build off the already-parsed (known-valid) origin so it cannot throw uncaught.
+    const url = new URL(path, parsed).toString();
     const headers = this.buildHmacHeaders(token, 'GET', path, requestId);
 
     const controller = new AbortController();
@@ -96,8 +108,9 @@ export class RunOwnershipService {
     try {
       const resp = await fetch(url, { method: 'GET', headers, signal: controller.signal });
       if (resp.status === 404) {
-        // Run does not exist yet — cache with the short negative TTL.
-        this.storeCache(flowRunId, null, now + this.negCacheTtlMs);
+        // Run does not exist yet — cache with the short negative TTL. Capture `now`
+        // at store time so a slow fetch doesn't shave the window.
+        this.storeCache(flowRunId, null, Date.now() + this.negCacheTtlMs);
         return null;
       }
       if (!resp.ok) {
@@ -111,8 +124,10 @@ export class RunOwnershipService {
       }
       const body = (await resp.json()) as { organizationId?: unknown };
       const org = typeof body.organizationId === 'string' ? body.organizationId : null;
-      // Positive hits cached for the long TTL; unexpected-shape null uses short TTL.
-      this.storeCache(flowRunId, org, now + (org !== null ? this.cacheTtlMs : this.negCacheTtlMs));
+      // Positive hits cached for the long TTL. A 200 with a bad/missing org
+      // (svc schema drift) is treated like the 404 case — short neg TTL — so it
+      // isn't pinned and self-heals once svc is fixed. Capture `now` at store time.
+      this.storeCache(flowRunId, org, Date.now() + (org !== null ? this.cacheTtlMs : this.negCacheTtlMs));
       return org;
     } catch (err) {
       // Never log the token or full URL (which would also be safe here, but keep

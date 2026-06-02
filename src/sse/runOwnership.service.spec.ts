@@ -135,7 +135,7 @@ describe('RunOwnershipService', () => {
     expect(second).toBe(ORG);
   });
 
-  it('OWN-1: null (404) result is NOT cached long — after negative TTL expires the run is fetched again', async () => {
+  it('OWN-1: null (404) is served from cache within the neg window, then refetched after it expires', async () => {
     // Use fake timers so we can advance past the negative TTL without real waiting.
     jest.useFakeTimers();
 
@@ -145,13 +145,43 @@ describe('RunOwnershipService', () => {
     expect(first).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
+    // Intermediate call WITHIN the neg window → must be served from cache (no refetch).
+    // Without this assertion the test would pass even if negative caching never happened.
+    const within = await service.getRunOrg(RUN2);
+    expect(within).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
     // Advance time past the negative TTL (default 5000 ms).
     jest.advanceTimersByTime(6000);
 
-    // Second call after expiry → should hit svc again, this time returning ORG.
+    // Next call after expiry → should hit svc again, this time returning ORG.
     fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
     const second = await service.getRunOrg(RUN2);
     expect(second).toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('OWN-1: positive result is served from cache within the TTL, then refetched after it expires', async () => {
+    jest.useFakeTimers();
+
+    // First call → 200 (positive cache entry stored with the long TTL, default 5min).
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    const first = await service.getRunOrg(RUN2);
+    expect(first).toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Within the TTL → served from cache (no refetch).
+    const within = await service.getRunOrg(RUN2);
+    expect(within).toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Advance past the positive TTL (5 min + 1s).
+    jest.advanceTimersByTime(5 * 60 * 1000 + 1000);
+
+    // Next call after expiry → refetch.
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    const after = await service.getRunOrg(RUN2);
+    expect(after).toBe(ORG);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -164,6 +194,16 @@ describe('RunOwnershipService', () => {
     await expect(pathService.getRunOrg(RUN)).resolves.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('path component'), expect.objectContaining({ baseUrl: 'https://svc.internal:3000/api' }));
+  });
+
+  it('OWN-2: fails closed (null, no fetch, no throw) when SVC_INTERNAL_URL is not a parseable URL', async () => {
+    process.env.SVC_INTERNAL_URL = 'not a url';
+    const badService = new RunOwnershipService(logger as unknown as KFLogger);
+
+    // Must resolve to null (fail-closed) — not reject — so the controller returns 403, not 500.
+    await expect(badService.getRunOrg(RUN)).resolves.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('not a valid URL'), expect.objectContaining({ baseUrl: 'not a url' }));
   });
 
   // ── OWN-3: correlation id forwarding ─────────────────────────────────────
