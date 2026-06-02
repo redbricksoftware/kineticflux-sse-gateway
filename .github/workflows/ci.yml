@@ -16,12 +16,11 @@ env:
   npm_config_fetch_retry_maxtimeout: '120000'
   npm_config_fetch_timeout: '600000'
 
-# Fast NestJS gateway with a mock-based jest suite (no DB/Docker). build + test run on
-# every push. No standalone `typecheck` script — `nest build` runs tsc. LINT not gated
-# yet (no-unsafe-* burndown pending). `[skip ci]` skips this gate.
+# Fast NestJS gateway with a mock-based jest suite (no DB/Docker). build + typecheck +
+# lint + test run on every push. `[skip ci]` skips this gate.
 jobs:
   check:
-    name: build · test
+    name: build · typecheck · lint · test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,4 +44,6 @@ jobs:
           done
           echo "::error::npm ci failed after 3 attempts"; exit 1
       - run: npm run build
+      - run: npm run typecheck
+      - run: npm run lint
       - run: npm test

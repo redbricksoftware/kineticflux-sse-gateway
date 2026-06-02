@@ -1,0 +1,68 @@
+# sse-gateway
+
+Per-run SSE fan-out gateway for kineticflux. Runs on `:3003` (Redis-only — no DB). The
+svc stream→pub-sub bridge `PUBLISH`es into `kf:run:<runId>` Redis channels when run
+events arrive; the gateway `SUBSCRIBE`s to those channels and fans each per-run channel
+out to browser `EventSource` clients at
+`GET /organizations/:orgId/runs/:flowRunId/events`. Auth is performed locally: the
+gateway verifies the access token using `JWT_ACCESS_SECRET` (must equal svc's
+`JWT_ACCESS_SECRET`) and gates every subscription via a run↔org ownership check against
+svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
+
+## Scripts
+
+| Script | Command | Purpose |
+|---|---|---|
+| `build` | `nest build` | Compile to `dist/` |
+| `start` | `node dist/main.js` | Production start |
+| `start:dev` | `NODE_ENV=development nest start --watch` | Watch-mode dev start with pretty logs |
+| `test` | `NODE_OPTIONS=--experimental-vm-modules jest --passWithNoTests` | Run unit tests |
+| `typecheck` | `tsc -p tsconfig.test.json --noEmit` | Full type-check (src + test-support) |
+| `lint` | `eslint "{src,test-support}/**/*.ts"` | Lint |
+| `lint:fix` | `eslint "{src,test-support}/**/*.ts" --fix` | Lint + auto-fix |
+| `format` | `prettier --write "{src,test-support}/**/*.ts"` | Format |
+| `hooks:install` | `git config core.hooksPath .githooks` | Install git hooks (run once after clone) |
+
+## Environment variables
+
+| Var | Required (prod) | Default | Purpose |
+|---|---|---|---|
+| `JWT_ACCESS_SECRET` | yes | `dev-access-secret` (dev only) | Verifies svc access tokens — MUST equal svc's `JWT_ACCESS_SECRET` or every stream 403s |
+| `SVC_INTERNAL_URL` | yes (https, non-loopback, origin only — no path) | — | svc base URL for the run-ownership check |
+| `SVC_INTERNAL_TOKEN` | yes | — | Bearer + HMAC key for `/internal/runs/:id/owner` |
+| `CORS_ALLOWED_ORIGINS` | yes | — | Comma-separated strict origin allowlist (no `*`) |
+| `STREAM_REDIS_URL` / `REDIS_URL` | no | `redis://localhost:6379` | Redis pub/sub source (`STREAM_REDIS_URL` preferred; falls back to `REDIS_URL`) |
+| `SSE_GATEWAY_PORT` | no | `3003` | Listen port |
+| `SSE_PER_ORG_LIMIT` | no | `50` | Max concurrent SSE streams per org |
+| `SSE_HEARTBEAT_MS` | no | `15000` | SSE comment heartbeat interval (ms) |
+| `SSE_IDLE_TIMEOUT_MS` | no | `600000` | Idle-connection reaper timeout (ms) |
+| `SVC_INTERNAL_TIMEOUT_MS` | no | `5000` | Run-ownership fetch timeout (ms) |
+| `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms) |
+| `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (not-found/error) ownership cache TTL (ms) |
+| `NODE_ENV` | — | — | `development` relaxes JWT/URL/CORS validation + enables dev secret default |
+
+See `.env.example` for local-dev placeholder values.
+
+## Operational notes
+
+### Clock sync (SEC-2)
+The gateway authenticates run-ownership calls to svc using HMAC-SHA256 over a
+`method\npath\ntimestamp` canonical string. The svc verifier tolerates only −30s/+5s
+clock skew. If the gateway host's clock drifts beyond that window, every ownership check
+returns 401 and every SSE subscription 403s. Keep all hosts NTP-synced.
+
+### Membership staleness (SEC-5)
+Org membership is read from the signed JWT access token, not re-queried on each request.
+A membership revoked after token issuance continues to be accepted until the token
+expires (the run↔org ownership gate still enforces that the run itself belongs to the
+claimed org). Keep access-token TTL short to bound the staleness window.
+
+### Readiness vs liveness
+- `GET /health` — liveness probe. Always returns `200` if the process is up, regardless
+  of Redis availability.
+- `GET /ready` — readiness probe. PINGs Redis and returns `503` if unavailable. Point
+  infra readiness probes at `/ready` so traffic is not routed before Redis is connected.
+
+### Git hooks (CFG-8)
+Run `npm run hooks:install` once after cloning. This installs the `.githooks/`
+pre-commit hook that auto-bumps the patch version on every commit.

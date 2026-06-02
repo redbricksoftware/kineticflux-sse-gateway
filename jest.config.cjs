@@ -15,7 +15,7 @@ module.exports = {
   },
   setupFiles: ['reflect-metadata'],
   setupFilesAfterEnv: ['<rootDir>/../test-support/jest-esm-globals.ts'],
-  collectCoverageFrom: ['**/*.(t|j)s'],
+  collectCoverageFrom: ['**/*.ts', '!**/*.spec.ts', '!**/*.d.ts'],
   coverageDirectory: '../coverage',
   // Belt-and-suspenders: Jest 30 + --experimental-vm-modules on Node 25 keeps
   // the process alive due to VM module sandbox context cleanup not completing
