@@ -16,14 +16,15 @@ export function validateSvcInternalUrl(rawUrl: string | undefined, nodeEnv = pro
 }
 
 /**
- * Requires JWT_SECRET outside development. The gateway verifies access tokens
- * locally with this HMAC key (the same `JWT_SECRET` svc signs them with), so a
- * missing/empty secret must fail boot rather than silently accepting unsigned
- * tokens. Local dev may run without it (no real tokens to verify).
+ * Requires JWT_ACCESS_SECRET outside development. The gateway verifies svc-issued
+ * access tokens locally with this HMAC key — it MUST equal svc's JWT_ACCESS_SECRET
+ * (svc/src/auth/auth.module.ts → ACCESS_TOKEN_SECRET_INJECT). A missing/empty secret
+ * must fail boot rather than silently rejecting every token. Local dev may run without
+ * it (the gateway defaults to svc's 'dev-access-secret' dev value — see app.module.ts).
  */
 export function validateJwtSecret(secret: string | undefined, nodeEnv = process.env.NODE_ENV): void {
   if (nodeEnv === 'development') return;
-  if (!secret) throw new Error('JWT_SECRET is required outside development');
+  if (!secret) throw new Error('JWT_ACCESS_SECRET is required outside development');
 }
 
 /**

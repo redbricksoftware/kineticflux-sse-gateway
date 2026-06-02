@@ -19,13 +19,13 @@ describe('validateSvcInternalUrl (HIGH-3)', () => {
   });
 });
 
-describe('validateJwtSecret (MEDIUM-3)', () => {
+describe('validateJwtSecret (SEC-1: aligns with svc JWT_ACCESS_SECRET)', () => {
   it('allows a missing secret in development', () => {
     expect(() => validateJwtSecret(undefined, 'development')).not.toThrow();
   });
-  it('rejects a missing secret in production', () => {
-    expect(() => validateJwtSecret(undefined, 'production')).toThrow(/JWT_SECRET/);
-    expect(() => validateJwtSecret('', 'production')).toThrow(/JWT_SECRET/);
+  it('rejects a missing secret in production, naming JWT_ACCESS_SECRET', () => {
+    expect(() => validateJwtSecret(undefined, 'production')).toThrow(/JWT_ACCESS_SECRET/);
+    expect(() => validateJwtSecret('', 'production')).toThrow(/JWT_ACCESS_SECRET/);
   });
   it('allows a present secret in production', () => {
     expect(() => validateJwtSecret('s3cret', 'production')).not.toThrow();

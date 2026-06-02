@@ -25,7 +25,7 @@ export class TokenValidatorService {
 
     let payload: AccessTokenClaims;
     try {
-      // Verifies HMAC signature + expiry locally with the shared JWT_SECRET.
+      // Verifies HMAC signature + expiry locally with the shared JWT_ACCESS_SECRET (svc's access-token secret).
       payload = await this.jwt.verifyAsync<AccessTokenClaims>(token);
     } catch {
       throw new UnauthorizedException();
