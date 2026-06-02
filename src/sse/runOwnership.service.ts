@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { KFLogger } from '@kineticflux/logger';
+import { internalHmacCanonicalString } from '@kineticflux/shared-dto/network';
 
 /**
  * Resolves a flow run's owning organizationId so the SSE controller can gate
@@ -160,12 +161,15 @@ export class RunOwnershipService {
   }
 
   /**
-   * v1 internal HMAC headers — canonical string `method\npath\ntimestamp`.
-   * Mirrors runner/src/worker/hmacSigner.ts (v1 arm).
+   * v1 internal HMAC headers — canonical string `method\npath\ntimestamp`, built
+   * via the shared `internalHmacCanonicalString` (SEC-3 single source of truth, the
+   * same helper svc's verifier and the runner signer use). Cannot drift from svc.
    */
   private buildHmacHeaders(token: string, method: string, path: string, requestId?: string): Record<string, string> {
     const ts = String(Math.floor(Date.now() / 1000));
-    const sig = createHmac('sha256', token).update(`${method}\n${path}\n${ts}`).digest('hex');
+    const sig = createHmac('sha256', token)
+      .update(internalHmacCanonicalString(method, path, ts))
+      .digest('hex');
     return {
       Authorization: `Bearer ${token}`,
       'X-Internal-Timestamp': ts,
