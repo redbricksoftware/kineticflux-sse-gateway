@@ -7,12 +7,16 @@ describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('rejects missing url in production', () => {
     expect(() => validateSvcInternalUrl(undefined, 'production')).toThrow(/required/i);
   });
-  it('rejects http scheme in production', () => {
-    expect(() => validateSvcInternalUrl('http://svc.internal:3000', 'production')).toThrow(/scheme/i);
+  // assertPublicUrl deliberately collapses every rejection reason (disallowed
+  // scheme, credentials, loopback, blocked IP) into one generic "host not allowed"
+  // message so it can't be used as an SSRF oracle. We assert rejection + the
+  // generic message, not a reason-specific one.
+  it('rejects http scheme in production (only https allowed)', () => {
+    expect(() => validateSvcInternalUrl('http://svc.internal:3000', 'production')).toThrow(/host not allowed/i);
   });
   it('rejects loopback host in production', () => {
-    expect(() => validateSvcInternalUrl('https://localhost:3000', 'production')).toThrow(/blocked|loopback/i);
-    expect(() => validateSvcInternalUrl('https://127.0.0.1:3000', 'production')).toThrow(/blocked|loopback/i);
+    expect(() => validateSvcInternalUrl('https://localhost:3000', 'production')).toThrow(/host not allowed/i);
+    expect(() => validateSvcInternalUrl('https://127.0.0.1:3000', 'production')).toThrow(/host not allowed/i);
   });
   it('allows an https internal/cluster host (incl. private IP) in production', () => {
     expect(() => validateSvcInternalUrl('https://svc.svc.cluster.local:3000', 'production')).not.toThrow();
