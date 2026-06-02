@@ -6,3 +6,6 @@
  * existing local import sites stable.
  */
 export { RUN_EVENTS_CHANNEL_PREFIX, runEventsChannel } from '@kineticflux/shared-dto/run-events';
+
+/** Canonical service name used for structured logging and module registration. */
+export const SERVICE_NAME = 'sse-gateway';

@@ -1,16 +1,20 @@
 import { Module } from '@nestjs/common';
+import { APP_FILTER } from '@nestjs/core';
 import { JwtModule } from '@nestjs/jwt';
 import { KFLoggerModule } from '@kineticflux/logger';
-import { Redis } from 'ioredis';
+import type { Redis } from 'ioredis';
 import { HealthController } from './health/health.controller.js';
 import { TokenValidatorService } from './auth/tokenValidator.service.js';
 import { SseFanoutService, SUBSCRIBER_REDIS, COMMAND_REDIS } from './sse/sseFanout.service.js';
 import { RunOwnershipService } from './sse/runOwnership.service.js';
 import { SseFanoutController } from './sse/sseFanout.controller.js';
+import { GlobalExceptionFilter } from './httpException.filter.js';
+import { redisProviders, RedisLifecycle } from './redis/redisClients.provider.js';
+import { SERVICE_NAME } from './constants.js';
 
 @Module({
   imports: [
-    KFLoggerModule.forRoot({ service: 'sse-gateway' }),
+    KFLoggerModule.forRoot({ service: SERVICE_NAME }),
     JwtModule.register({
       // Verifies svc-issued ACCESS tokens. Secret MUST equal svc's JWT_ACCESS_SECRET
       // (svc auth.module ACCESS_TOKEN_SECRET_INJECT). The 'dev-access-secret' default
@@ -28,20 +32,13 @@ import { SseFanoutController } from './sse/sseFanout.controller.js';
     TokenValidatorService,
     SseFanoutService,
     RunOwnershipService,
+    ...redisProviders,
     {
-      provide: SUBSCRIBER_REDIS,
-      useFactory: () => {
-        const url = process.env.STREAM_REDIS_URL ?? process.env.REDIS_URL ?? 'redis://localhost:6379';
-        return new Redis(url, { maxRetriesPerRequest: null, lazyConnect: false });
-      },
+      provide: RedisLifecycle,
+      inject: [SUBSCRIBER_REDIS, COMMAND_REDIS],
+      useFactory: (s: Redis, c: Redis) => new RedisLifecycle(s, c),
     },
-    {
-      provide: COMMAND_REDIS,
-      useFactory: () => {
-        const url = process.env.STREAM_REDIS_URL ?? process.env.REDIS_URL ?? 'redis://localhost:6379';
-        return new Redis(url, { maxRetriesPerRequest: null, lazyConnect: false });
-      },
-    },
+    { provide: APP_FILTER, useClass: GlobalExceptionFilter },
   ],
 })
 export class AppModule {}
