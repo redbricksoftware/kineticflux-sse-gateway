@@ -1,6 +1,7 @@
 import { Controller, ForbiddenException, Get, Param, ParseUUIDPipe, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { SseAuthGuard } from '../auth/auth.guard.js';
+import type { ValidatedUser } from '../auth/tokenValidator.service.js';
 import { RunOwnershipService } from './runOwnership.service.js';
 import { SseFanoutService } from './sseFanout.service.js';
 
@@ -14,7 +15,7 @@ export class SseFanoutController {
 
   @Get()
   async stream(@Param('orgId', new ParseUUIDPipe()) orgId: string, @Param('flowRunId', new ParseUUIDPipe()) flowRunId: string, @Req() req: Request, @Res() res: Response): Promise<void> {
-    const user = (req as { user?: { userId: string; organizationIds: string[] } }).user;
+    const user = (req as Request & { user?: ValidatedUser }).user;
     // 1. User↔org binding: caller must be a member of the URL org.
     if (!user || !user.organizationIds.includes(orgId)) throw new ForbiddenException();
 

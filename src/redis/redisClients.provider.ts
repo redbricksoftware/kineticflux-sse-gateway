@@ -1,7 +1,7 @@
 import { type Provider, type OnModuleDestroy } from '@nestjs/common';
 import { Redis } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
-import { SUBSCRIBER_REDIS, COMMAND_REDIS } from '../sse/sseFanout.service.js';
+import { SUBSCRIBER_REDIS, COMMAND_REDIS } from './tokens.js';
 
 function makeClient(role: string, logger: KFLogger): Redis {
   const url = process.env.STREAM_REDIS_URL ?? process.env.REDIS_URL ?? 'redis://localhost:6379';

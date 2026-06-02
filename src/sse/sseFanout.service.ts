@@ -1,15 +1,21 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import type { Response } from 'express';
 import type { Redis } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
 import { runEventsChannel } from '../constants.js';
+import { SUBSCRIBER_REDIS, COMMAND_REDIS } from '../redis/tokens.js';
 
-export const SUBSCRIBER_REDIS = 'SUBSCRIBER_REDIS';
-/** Separate Redis connection for INCR/DECR — a connection in subscribe mode cannot issue normal commands. */
-export const COMMAND_REDIS = 'COMMAND_REDIS';
+export { SUBSCRIBER_REDIS, COMMAND_REDIS } from '../redis/tokens.js';
+
+type Writer = (channel: string, message: string) => void;
+
+/** Extract the numeric result from the first slot of a multi().exec() result (incr). */
+function extractIncrResult(execResult: [error: Error | null, result: unknown][] | null): number {
+  return Number(execResult?.[0]?.[1] ?? 0);
+}
 
 @Injectable()
-export class SseFanoutService {
+export class SseFanoutService implements OnModuleInit {
   private readonly perOrgLimit = Number(process.env.SSE_PER_ORG_LIMIT ?? 50);
   // SECURITY/RELIABILITY (audit HIGH: dead-connection reaping). A SSE comment
   // heartbeat keeps reverse-proxies from closing idle connections and lets the
@@ -20,16 +26,33 @@ export class SseFanoutService {
   private readonly heartbeatMs = Number(process.env.SSE_HEARTBEAT_MS ?? 15_000);
   private readonly idleTimeoutMs = Number(process.env.SSE_IDLE_TIMEOUT_MS ?? 10 * 60 * 1000);
 
+  /** channel -> set of per-connection writers. Exactly one Redis SUBSCRIBE per channel. */
+  private readonly channels = new Map<string, Set<Writer>>();
+
   constructor(
     @Inject(SUBSCRIBER_REDIS) private readonly subscriber: Redis,
     @Inject(COMMAND_REDIS) private readonly command: Redis,
     private readonly logger: KFLogger,
   ) {}
 
+  onModuleInit(): void {
+    // SSE-2: exactly ONE 'message' listener for the whole gateway; dispatch by channel.
+    this.subscriber.on('message', (ch: string, message: string) => {
+      const set = this.channels.get(ch);
+      if (!set) return;
+      for (const writer of set) writer(ch, message);
+    });
+  }
+
   async subscribe(runId: string, orgId: string, res: Response): Promise<void> {
     const slotKey = `sse:conn:${orgId}`;
-    const current = await this.command.incr(slotKey);
-    await this.command.expire(slotKey, 60 * 60); // safety reaper if a disconnect is missed
+    // SSE-4: atomic incr + ttl in one round trip so a key can never end up without an expiry.
+    const execResult = await this.command
+      .multi()
+      .incr(slotKey)
+      .expire(slotKey, 60 * 60)
+      .exec();
+    const current = extractIncrResult(execResult);
     if (current > this.perOrgLimit) {
       await this.command.decr(slotKey);
       res.statusCode = 429;
@@ -47,55 +70,68 @@ export class SseFanoutService {
 
     const channel = runEventsChannel(runId);
     let cleaned = false;
-    let idleTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const cleanup = (): void => {
-      if (cleaned) return;
-      cleaned = true;
-      clearInterval(heartbeat);
-      if (idleTimer) clearTimeout(idleTimer);
-      this.subscriber.removeListener('message', handler);
-      void this.subscriber.unsubscribe(channel);
-      void this.command.decr(slotKey);
-      if (!res.writableEnded) res.end();
-    };
+    let idleTimer: ReturnType<typeof setTimeout> | undefined; // SSE-6: declared up front
+    // Boxed so the cleanup closure can reference the interval handle before setInterval is called.
+    const hb: { timer?: ReturnType<typeof setInterval> } = {};
 
     const resetIdleTimer = (): void => {
       if (cleaned) return;
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         this.logger.warn('SSE connection idle-timed-out; reaping', { channel });
-        cleanup();
+        void cleanup();
       }, this.idleTimeoutMs);
     };
 
-    const handler = (ch: string, message: string): void => {
-      if (ch !== channel) return;
+    const writer: Writer = (ch, message) => {
+      if (ch !== channel) return; // defensive; dispatcher already keys by channel
       try {
         const parsed = JSON.parse(message) as { type: string; runId: string };
         if (parsed.runId !== runId) return;
         resetIdleTimer(); // a real run event keeps the connection alive
         const safeType = String(parsed.type).replace(/[\r\n]/g, '');
         const safeData = message.replace(/\r?\n/g, '\ndata: '); // multi-line SSE encoding preserves JSON
-        res.write(`event: ${safeType}\ndata: ${safeData}\n\n`);
-        if (parsed.type === 'run-finished') {
-          cleanup();
-        }
+        if (!res.writableEnded) res.write(`event: ${safeType}\ndata: ${safeData}\n\n`); // SSE-5
+        if (parsed.type === 'run-finished') void cleanup();
       } catch {
         this.logger.warn('Unparseable SSE message', { channel, byteLength: message.length });
       }
     };
 
-    this.subscriber.on('message', handler);
-    await this.subscriber.subscribe(channel);
+    const cleanup = async (): Promise<void> => {
+      if (cleaned) return;
+      cleaned = true;
+      if (hb.timer) clearInterval(hb.timer);
+      if (idleTimer) clearTimeout(idleTimer);
+      const set = this.channels.get(channel);
+      set?.delete(writer);
+      if (set && set.size === 0) {
+        // SSE-1: only UNSUBSCRIBE when the last writer leaves
+        this.channels.delete(channel);
+        await this.subscriber.unsubscribe(channel);
+      }
+      await this.command.decr(slotKey);
+      if (!res.writableEnded) res.end();
+    };
+
+    // Register writer; SUBSCRIBE only for the FIRST writer on this channel.
+    let set = this.channels.get(channel);
+    if (!set) {
+      set = new Set<Writer>();
+      this.channels.set(channel, set);
+      set.add(writer);
+      await this.subscriber.subscribe(channel);
+    } else {
+      set.add(writer);
+    }
 
     // Heartbeat keeps the connection observable; a comment frame (`:` prefix) is
     // ignored by EventSource but proves liveness to the client and proxies.
-    const heartbeat: ReturnType<typeof setInterval> = setInterval(() => {
+    hb.timer = setInterval(() => {
       if (!res.writableEnded) res.write(': heartbeat\n\n');
     }, this.heartbeatMs);
     resetIdleTimer();
 
-    res.on('close', cleanup);
+    res.on('close', () => void cleanup());
   }
 }

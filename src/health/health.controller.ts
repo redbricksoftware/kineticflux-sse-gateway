@@ -1,6 +1,6 @@
 import { Controller, Get, Inject, ServiceUnavailableException } from '@nestjs/common';
 import type { Redis } from 'ioredis';
-import { COMMAND_REDIS } from '../sse/sseFanout.service.js';
+import { COMMAND_REDIS } from '../redis/tokens.js';
 
 @Controller()
 export class HealthController {

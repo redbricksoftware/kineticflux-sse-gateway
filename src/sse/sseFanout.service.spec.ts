@@ -2,7 +2,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { EventEmitter } from 'node:events';
 import type { Response } from 'express';
 import { KFLogger } from '@kineticflux/logger';
-import { SseFanoutService, SUBSCRIBER_REDIS, COMMAND_REDIS } from './sseFanout.service.js';
+import { SseFanoutService } from './sseFanout.service.js';
+import { SUBSCRIBER_REDIS, COMMAND_REDIS } from '../redis/tokens.js';
 import { runEventsChannel, RUN_EVENTS_CHANNEL_PREFIX } from '../constants.js';
 
 /** Mock Express Response capturing written SSE frames + emitting lifecycle events. */
@@ -43,34 +44,44 @@ interface MockRedis {
   subscribe: jest.Mock;
   unsubscribe: jest.Mock;
   on: (event: string, cb: (...args: unknown[]) => void) => EventEmitter;
-  removeListener: jest.Mock;
   /** Test-only: drive the 'message' handler the service registers. */
   emit: (event: string, ...args: unknown[]) => boolean;
+  /** Test-only: inspect listener count for SSE-2 assertion. */
+  listenerCount: (event: string) => number;
 }
 
 function makeRedis(): MockRedis {
   const emitter = new EventEmitter();
+  emitter.setMaxListeners(100); // avoid false MaxListeners warnings in tests
   return {
     subscribe: jest.fn().mockResolvedValue(undefined),
     unsubscribe: jest.fn().mockResolvedValue(undefined),
     on: (event: string, cb: (...args: unknown[]) => void) => emitter.on(event, cb),
-    removeListener: jest.fn((event: string, cb: (...args: unknown[]) => void) => emitter.removeListener(event, cb)),
     emit: (event: string, ...args: unknown[]) => emitter.emit(event, ...args),
+    listenerCount: (event: string) => emitter.listenerCount(event),
   };
 }
 
-/** Mock command Redis that emulates a real per-key INCR/DECR counter. */
+/** Pipeline mock returned by multi() — supports incr + expire chaining. */
+interface MockPipeline {
+  incr: (key: string) => MockPipeline;
+  expire: (key: string, ttl: number) => MockPipeline;
+  exec: () => Promise<[[null, number], [null, number]]>;
+}
+
+/** Mock command Redis that emulates a real per-key INCR/DECR counter + multi pipeline. */
 interface MockCommandRedis {
   incr: jest.Mock;
   decr: jest.Mock;
   expire: jest.Mock;
+  multi: jest.Mock;
   /** Test-only view of the in-memory counter map. */
   _counts: Map<string, number>;
 }
 
 function makeCommandRedis(): MockCommandRedis {
   const counts = new Map<string, number>();
-  return {
+  const obj: MockCommandRedis = {
     incr: jest.fn((key: string) => {
       const next = (counts.get(key) ?? 0) + 1;
       counts.set(key, next);
@@ -82,8 +93,28 @@ function makeCommandRedis(): MockCommandRedis {
       return Promise.resolve(next);
     }),
     expire: jest.fn().mockResolvedValue(1),
+    multi: jest.fn(() => {
+      let capturedIncrKey = '';
+      const pipeline: MockPipeline = {
+        incr: (key: string) => {
+          capturedIncrKey = key;
+          return pipeline;
+        },
+        expire: (_key: string, _ttl: number) => pipeline,
+        exec: (): Promise<[[null, number], [null, number]]> => {
+          const next = (counts.get(capturedIncrKey) ?? 0) + 1;
+          counts.set(capturedIncrKey, next);
+          return Promise.resolve([
+            [null, next],
+            [null, 1],
+          ]);
+        },
+      };
+      return pipeline;
+    }),
     _counts: counts,
   };
+  return obj;
 }
 
 interface LoggerMock {
@@ -112,17 +143,19 @@ async function buildService(overrides?: { subscriber?: MockRedis; command?: Mock
   const module: TestingModule = await Test.createTestingModule({
     providers: [SseFanoutService, { provide: SUBSCRIBER_REDIS, useValue: subscriber }, { provide: COMMAND_REDIS, useValue: command }, { provide: KFLogger, useValue: logger }],
   }).compile();
-  return { service: module.get(SseFanoutService), subscriber, command, logger };
+  const service = module.get(SseFanoutService);
+  service.onModuleInit(); // register the single dispatcher
+  return { service, subscriber, command, logger };
 }
 
 /** Pass a MockRes to the service, which expects an Express Response. */
 const asResponse = (res: MockRes): Response => res as unknown as Response;
 
-/** Flush microtasks so the awaited incr/expire complete and the message handler registers. */
-function flush(): Promise<void> {
-  return Promise.resolve()
-    .then(() => Promise.resolve())
-    .then(() => Promise.resolve());
+/** Flush microtasks so the awaited multi().exec() / subscribe complete and writers register. */
+function flush(depth = 5): Promise<void> {
+  let p = Promise.resolve();
+  for (let i = 0; i < depth; i++) p = p.then(() => Promise.resolve());
+  return p;
 }
 
 describe('SseFanoutService', () => {
@@ -139,11 +172,11 @@ describe('SseFanoutService', () => {
 
   it('subscribes to the correct channel and writes SSE frames for incoming messages', async () => {
     const res = makeRes();
-    const promise = service.subscribe('run-123', 'org-abc', asResponse(res));
+    void service.subscribe('run-123', 'org-abc', asResponse(res));
     await flush();
 
     redis.emit('message', 'kf:run:run-123', JSON.stringify({ type: 'vertex-started', runId: 'run-123', vertexId: 'v1' }));
-    await promise;
+    await flush();
 
     expect(redis.subscribe).toHaveBeenCalledWith('kf:run:run-123');
     expect(res.setHeader).toHaveBeenCalledWith('Content-Type', 'text/event-stream');
@@ -155,10 +188,10 @@ describe('SseFanoutService', () => {
   it('subscribes to the channel derived from the shared prefix (MEDIUM-4)', async () => {
     const res = makeRes();
     const runId = 'run-xyz';
-    const promise = service.subscribe(runId, 'org-abc', asResponse(res));
+    void service.subscribe(runId, 'org-abc', asResponse(res));
     await flush();
     redis.emit('message', runEventsChannel(runId), JSON.stringify({ type: 'run-finished', runId }));
-    await promise;
+    await flush();
     expect(redis.subscribe).toHaveBeenCalledWith(runEventsChannel(runId));
     expect(runEventsChannel(runId)).toBe(`${RUN_EVENTS_CHANNEL_PREFIX}${runId}`);
   });
@@ -166,12 +199,12 @@ describe('SseFanoutService', () => {
   it('strips CR/LF from the event type before writing the SSE frame (MEDIUM-5)', async () => {
     const res = makeRes();
     const runId = 'run-evil';
-    const promise = service.subscribe(runId, 'org-abc', asResponse(res));
+    void service.subscribe(runId, 'org-abc', asResponse(res));
     await flush();
 
     const evil = JSON.stringify({ type: 'run-finished\ndata: injected', runId });
     redis.emit('message', runEventsChannel(runId), evil);
-    await promise;
+    await flush();
 
     const frame = res._written.join('');
     expect(frame).toContain('event: run-finisheddata: injected');
@@ -180,26 +213,38 @@ describe('SseFanoutService', () => {
 
   it('unsubscribes and ends response on run-finished event', async () => {
     const res = makeRes();
-    const promise = service.subscribe('run-456', 'org-abc', asResponse(res));
+    void service.subscribe('run-456', 'org-abc', asResponse(res));
     await flush();
 
     redis.emit('message', 'kf:run:run-456', JSON.stringify({ type: 'run-finished', runId: 'run-456' }));
-    await promise;
+    await flush(); // drain async cleanup (unsubscribe + decr + end)
 
     expect(redis.unsubscribe).toHaveBeenCalledWith('kf:run:run-456');
     expect(res.end).toHaveBeenCalled();
   });
 
-  it('uses Redis INCR/DECR for the per-org slot and 429s over limit (LOW-4)', async () => {
+  it('uses Redis multi pipeline for the per-org slot and 429s over limit (LOW-4 + SSE-4)', async () => {
     process.env.SSE_PER_ORG_LIMIT = '50';
     const command2 = makeCommandRedis();
-    command2.incr.mockResolvedValueOnce(51); // first call: already over limit
+    // Override multi to simulate already-over-limit: incr returns 51
+    command2.multi.mockImplementationOnce(() => {
+      const pipeline = {
+        incr: () => pipeline,
+        expire: () => pipeline,
+        exec: () =>
+          Promise.resolve([
+            [null, 51],
+            [null, 1],
+          ]),
+      };
+      return pipeline;
+    });
     const { service: svc2 } = await buildService({ command: command2 });
 
     const res = makeRes();
     await svc2.subscribe('r1', 'o1', asResponse(res));
 
-    expect(command2.incr).toHaveBeenCalledWith('sse:conn:o1');
+    expect(command2.multi).toHaveBeenCalled();
     expect(command2.decr).toHaveBeenCalledWith('sse:conn:o1'); // rolled back
     expect(res.statusCode).toBe(429);
     expect(res.end).toHaveBeenCalledWith(JSON.stringify({ error: 'too_many_streams', limit: 50 }));
@@ -213,21 +258,20 @@ describe('SseFanoutService', () => {
     await flush();
 
     res.emit('close');
-    await Promise.resolve();
+    await flush(); // drain async cleanup (unsubscribe + decr + end)
 
     expect(redis.unsubscribe).toHaveBeenCalledWith('kf:run:run-789');
-    expect(redis.removeListener).toHaveBeenCalled();
     expect(command.decr).toHaveBeenCalledWith('sse:conn:org-abc');
   });
 
   it('filters messages from other channels (wrong ch argument)', async () => {
     const res = makeRes();
-    const promise = service.subscribe('run-aaa', 'org-abc', asResponse(res));
+    void service.subscribe('run-aaa', 'org-abc', asResponse(res));
     await flush();
 
     redis.emit('message', 'kf:run:run-OTHER', JSON.stringify({ type: 'vertex-started', runId: 'run-OTHER' }));
     redis.emit('message', 'kf:run:run-aaa', JSON.stringify({ type: 'run-finished', runId: 'run-aaa' }));
-    await promise;
+    await flush(); // drain async cleanup
 
     const writtenFrames = res._written;
     expect(writtenFrames.every((f: string) => !f.includes('run-OTHER'))).toBe(true);
@@ -236,12 +280,12 @@ describe('SseFanoutService', () => {
 
   it('does not double-cleanup on concurrent close and run-finished', async () => {
     const res = makeRes();
-    const promise = service.subscribe('run-dc', 'org-abc', asResponse(res));
+    void service.subscribe('run-dc', 'org-abc', asResponse(res));
     await flush();
 
     redis.emit('message', 'kf:run:run-dc', JSON.stringify({ type: 'run-finished', runId: 'run-dc' }));
     res.emit('close');
-    await promise;
+    await flush(); // drain both concurrent async cleanups
 
     expect(redis.unsubscribe).toHaveBeenCalledTimes(1);
     expect(command.decr).toHaveBeenCalledTimes(1);
@@ -250,13 +294,13 @@ describe('SseFanoutService', () => {
   it('logs unparseable messages via KFLogger with channel + length only (LOW-3)', async () => {
     const { service: svc3, subscriber: sub3, logger } = await buildService();
     const res = makeRes();
-    const promise = svc3.subscribe('run-bad', 'org-abc', asResponse(res));
+    void svc3.subscribe('run-bad', 'org-abc', asResponse(res));
     await flush();
 
     sub3.emit('message', 'kf:run:run-bad', 'not-json{');
     // resolve via a follow-up valid run-finished
     sub3.emit('message', 'kf:run:run-bad', JSON.stringify({ type: 'run-finished', runId: 'run-bad' }));
-    await promise;
+    await flush();
 
     expect(logger.warn).toHaveBeenCalledWith(
       'Unparseable SSE message',
@@ -268,6 +312,54 @@ describe('SseFanoutService', () => {
     // raw body never logged
     const loggedArgs = logger.warn.mock.calls.flat();
     expect(JSON.stringify(loggedArgs)).not.toContain('not-json{');
+  });
+
+  // ── SSE-1: multi-viewer regression ───────────────────────────────────────────
+  it('SSE-1: first client disconnect does NOT unsubscribe the channel while a second client is still active', async () => {
+    const resA = makeRes();
+    const resB = makeRes();
+
+    // Both subscribe to the same runId on the same service instance.
+    void service.subscribe('run-mv', 'org-abc', asResponse(resA));
+    await flush();
+    void service.subscribe('run-mv', 'org-abc', asResponse(resB));
+    await flush();
+
+    // SUBSCRIBE should have been called exactly ONCE (second call reuses the channel).
+    expect(redis.subscribe).toHaveBeenCalledTimes(1);
+    expect(redis.subscribe).toHaveBeenCalledWith('kf:run:run-mv');
+
+    // First client disconnects.
+    resA.emit('close');
+    await flush(); // drain async cleanup for resA
+
+    // Channel is still in use by resB — MUST NOT unsubscribe yet.
+    expect(redis.unsubscribe).not.toHaveBeenCalled();
+
+    // A message must still reach resB.
+    redis.emit('message', 'kf:run:run-mv', JSON.stringify({ type: 'vertex-started', runId: 'run-mv' }));
+    await flush();
+    expect(resB._written.some((f) => f.includes('vertex-started'))).toBe(true);
+
+    // Second client disconnects → now unsubscribe.
+    resB.emit('close');
+    await flush(); // drain async cleanup for resB
+    expect(redis.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(redis.unsubscribe).toHaveBeenCalledWith('kf:run:run-mv');
+  });
+
+  // ── SSE-2: single listener ────────────────────────────────────────────────────
+  it('SSE-2: exactly ONE "message" listener is registered on the subscriber regardless of subscribe count', async () => {
+    // One listener was registered by onModuleInit() in buildService().
+    expect(redis.listenerCount('message')).toBe(1);
+
+    // Opening several more subscriptions must NOT add more listeners.
+    void service.subscribe('run-s1', 'org-x', asResponse(makeRes()));
+    void service.subscribe('run-s2', 'org-x', asResponse(makeRes()));
+    void service.subscribe('run-s3', 'org-x', asResponse(makeRes()));
+    await flush();
+
+    expect(redis.listenerCount('message')).toBe(1);
   });
 });
 
@@ -308,7 +400,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     await service.subscribe('run-hb2', 'org-abc', asResponse(res));
 
     res.emit('close'); // client disconnects → cleanup
-    await Promise.resolve();
+    await flush(); // drain async cleanup
 
     expect(clearIntervalSpy).toHaveBeenCalled();
 
@@ -325,7 +417,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     await service.subscribe('run-idle', 'org-abc', asResponse(res));
 
     jest.advanceTimersByTime(600000);
-    await Promise.resolve();
+    await flush(); // drain async cleanup after timer fires
 
     expect(subscriber.unsubscribe).toHaveBeenCalledWith('kf:run:run-idle');
     expect(command.decr).toHaveBeenCalledWith('sse:conn:org-abc');
@@ -344,12 +436,12 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
 
     // Advancing past the *original* deadline must NOT reap (timer was reset).
     jest.advanceTimersByTime(2000);
-    await Promise.resolve();
+    await flush();
     expect(res.end).not.toHaveBeenCalled();
 
     // But a full idle window with no events does reap.
     jest.advanceTimersByTime(600000);
-    await Promise.resolve();
+    await flush(); // drain async cleanup after timer fires
     expect(subscriber.unsubscribe).toHaveBeenCalledWith('kf:run:run-active');
   });
 
@@ -360,7 +452,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     await service.subscribe('run-ct', 'org-abc', asResponse(res));
 
     res.emit('close');
-    await Promise.resolve();
+    await flush(); // drain async cleanup
     expect(clearTimeoutSpy).toHaveBeenCalled();
   });
 });
