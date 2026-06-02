@@ -5,13 +5,17 @@ import { KFLogger } from '@kineticflux/logger';
 import { runEventsChannel } from '../constants.js';
 import { SUBSCRIBER_REDIS, COMMAND_REDIS } from '../redis/tokens.js';
 
-export { SUBSCRIBER_REDIS, COMMAND_REDIS } from '../redis/tokens.js';
-
 type Writer = (channel: string, message: string) => void;
 
-/** Extract the numeric result from the first slot of a multi().exec() result (incr). */
+/**
+ * Extract the numeric result from the first slot of a multi().exec() result (incr).
+ * Guards the per-command error slot: a non-null error (or a null exec result) is
+ * treated as 0 so the connection is allowed rather than wrongly 429'd on a Redis hiccup.
+ */
 function extractIncrResult(execResult: [error: Error | null, result: unknown][] | null): number {
-  return Number(execResult?.[0]?.[1] ?? 0);
+  const entry = execResult?.[0];
+  if (!entry || entry[0] !== null) return 0;
+  return Number(entry[1] ?? 0);
 }
 
 @Injectable()
@@ -105,12 +109,18 @@ export class SseFanoutService implements OnModuleInit {
       if (idleTimer) clearTimeout(idleTimer);
       const set = this.channels.get(channel);
       set?.delete(writer);
-      if (set && set.size === 0) {
-        // SSE-1: only UNSUBSCRIBE when the last writer leaves
-        this.channels.delete(channel);
-        await this.subscriber.unsubscribe(channel);
+      // Never reject: cleanup is fired via `void cleanup()` (close/finish/idle/error),
+      // so a Redis hiccup must not surface as an unhandled rejection that crashes the process.
+      try {
+        if (set && set.size === 0) {
+          // SSE-1: only UNSUBSCRIBE when the last writer leaves
+          this.channels.delete(channel);
+          await this.subscriber.unsubscribe(channel);
+        }
+        await this.command.decr(slotKey);
+      } catch (err) {
+        this.logger.error('SSE cleanup failed', { channel, err });
       }
-      await this.command.decr(slotKey);
       if (!res.writableEnded) res.end();
     };
 
@@ -120,7 +130,17 @@ export class SseFanoutService implements OnModuleInit {
       set = new Set<Writer>();
       this.channels.set(channel, set);
       set.add(writer);
-      await this.subscriber.subscribe(channel);
+      try {
+        await this.subscriber.subscribe(channel);
+      } catch (err) {
+        // Roll back so a failed subscribe doesn't leak the slot or leave a phantom channel.
+        this.logger.error('SSE subscribe failed', { channel, err });
+        set.delete(writer);
+        if (set.size === 0) this.channels.delete(channel);
+        await this.command.decr(slotKey).catch(() => undefined);
+        if (!res.writableEnded) res.end();
+        return;
+      }
     } else {
       set.add(writer);
     }

@@ -361,6 +361,31 @@ describe('SseFanoutService', () => {
 
     expect(redis.listenerCount('message')).toBe(1);
   });
+
+  // ── subscribe-failure rollback (Task B review #4) ────────────────────────────
+  it('rolls back the slot + channel and ends the response when the first-writer SUBSCRIBE rejects', async () => {
+    redis.subscribe.mockRejectedValueOnce(new Error('redis down'));
+
+    const res = makeRes();
+    // Must resolve (not throw) even though subscribe rejected.
+    await expect(service.subscribe('run-fail', 'org-abc', asResponse(res))).resolves.toBeUndefined();
+
+    // Slot was incremented (via multi) then rolled back.
+    expect(command.decr).toHaveBeenCalledWith('sse:conn:org-abc');
+    expect(command._counts.get('sse:conn:org-abc')).toBe(0);
+
+    // Response ended.
+    expect(res.end).toHaveBeenCalled();
+
+    // No phantom channel entry left behind: a fresh subscribe to the SAME channel
+    // must trigger a brand-new SUBSCRIBE (proving the map entry was removed).
+    redis.subscribe.mockResolvedValueOnce(undefined);
+    const res2 = makeRes();
+    void service.subscribe('run-fail', 'org-abc', asResponse(res2));
+    await flush();
+    expect(redis.subscribe).toHaveBeenCalledWith('kf:run:run-fail');
+    expect(redis.subscribe).toHaveBeenCalledTimes(2); // first (rejected) + second (fresh)
+  });
 });
 
 describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reaping)', () => {
