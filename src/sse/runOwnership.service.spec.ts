@@ -25,6 +25,7 @@ type FetchMock = jest.Mock<Promise<MockResponse>, [url: string, init: { method: 
 
 const ORG = '11111111-1111-1111-1111-111111111111';
 const RUN = '33333333-3333-3333-3333-333333333333';
+const RUN2 = '44444444-4444-4444-4444-444444444444';
 const TOKEN = 'super-internal-token';
 const BASE = 'https://svc.internal:3000';
 
@@ -47,6 +48,7 @@ describe('RunOwnershipService', () => {
     delete process.env.SVC_INTERNAL_TOKEN;
     (globalThis as { fetch?: typeof fetch }).fetch = undefined;
     jest.restoreAllMocks();
+    jest.useRealTimers();
   });
 
   it('returns the organizationId from a 200 response', async () => {
@@ -118,5 +120,108 @@ describe('RunOwnershipService', () => {
     );
     await expect(slowService.getRunOrg(RUN)).resolves.toBeNull();
     delete process.env.SVC_INTERNAL_TIMEOUT_MS;
+  });
+
+  // ── OWN-1: in-memory TTL cache ────────────────────────────────────────────
+
+  it('OWN-1: second call for the same run resolves from cache (fetch called exactly once)', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+
+    const first = await service.getRunOrg(RUN);
+    const second = await service.getRunOrg(RUN);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(first).toBe(ORG);
+    expect(second).toBe(ORG);
+  });
+
+  it('OWN-1: null (404) result is NOT cached long — after negative TTL expires the run is fetched again', async () => {
+    // Use fake timers so we can advance past the negative TTL without real waiting.
+    jest.useFakeTimers();
+
+    // First call → 404 (negative cache entry stored with short TTL).
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: () => Promise.resolve({}) });
+    const first = await service.getRunOrg(RUN2);
+    expect(first).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Advance time past the negative TTL (default 5000 ms).
+    jest.advanceTimersByTime(6000);
+
+    // Second call after expiry → should hit svc again, this time returning ORG.
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    const second = await service.getRunOrg(RUN2);
+    expect(second).toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // ── OWN-2: SVC_INTERNAL_URL origin validation ─────────────────────────────
+
+  it('OWN-2: returns null + logs error + does NOT fetch when SVC_INTERNAL_URL has a path component', async () => {
+    process.env.SVC_INTERNAL_URL = 'https://svc.internal:3000/api';
+    const pathService = new RunOwnershipService(logger as unknown as KFLogger);
+
+    await expect(pathService.getRunOrg(RUN)).resolves.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('path component'), expect.objectContaining({ baseUrl: 'https://svc.internal:3000/api' }));
+  });
+
+  // ── OWN-3: correlation id forwarding ─────────────────────────────────────
+
+  it('OWN-3: uses the supplied requestId in X-Request-Id header', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    const correlationId = 'test-correlation-id-abc123';
+    await service.getRunOrg(RUN, correlationId);
+    const init = fetchMock.mock.calls[0][1];
+    expect(init.headers['X-Request-Id']).toBe(correlationId);
+  });
+
+  it('OWN-3: mints a UUID for X-Request-Id when requestId is omitted', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    await service.getRunOrg(RUN);
+    const init = fetchMock.mock.calls[0][1];
+    const reqId = init.headers['X-Request-Id'];
+    // UUID v4 format: xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx
+    expect(reqId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+
+  // ── OWN-4 / SEC-2: 401 observability ─────────────────────────────────────
+
+  it('OWN-4/SEC-2: logs a specific warn message on 401 (clock skew / token mismatch)', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 401, json: () => Promise.resolve({}) });
+    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('clock skew'), expect.objectContaining({ status: 401 }));
+    // Must NOT log the generic non-2xx message for 401
+    expect(logger.warn).not.toHaveBeenCalledWith('Run-ownership check returned non-2xx', expect.anything());
+  });
+
+  it('OWN-4: logs generic non-2xx warn for non-401 errors (e.g. 500)', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
+    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith('Run-ownership check returned non-2xx', expect.objectContaining({ status: 500 }));
+  });
+
+  // ── SEC-3: HMAC wire-format contract test ─────────────────────────────────
+  //
+  // This oracle MIRRORS `svc/src/artifacts/guards/hmac-verifier.ts`.
+  // If svc's canonical string or skew window changes, update both here and in
+  // the service. The shared-helper extraction that removes this duplication is
+  // tracked as Wave 2 / SEC-3.
+
+  it('SEC-3: produces headers that satisfy svc verifyInternalHmac semantics (SEC-3 contract)', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    await service.getRunOrg(RUN);
+    const init = fetchMock.mock.calls[0][1];
+    const headers = init.headers;
+    const ts = headers['X-Internal-Timestamp'];
+    const path = `/internal/runs/${RUN}/owner`;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const tsNum = Number(ts);
+    expect(Number.isNaN(tsNum)).toBe(false);
+    expect(nowSec - tsNum).toBeLessThanOrEqual(30); // svc MAX_AGE_SEC
+    expect(tsNum - nowSec).toBeLessThanOrEqual(5); // svc MAX_FUTURE_SEC
+    const expected = createHmac('sha256', TOKEN).update(`GET\n${path}\n${ts}`).digest('hex');
+    expect(headers['X-Internal-Signature']).toBe(expected);
+    expect(headers.Authorization).toBe(`Bearer ${TOKEN}`);
   });
 });

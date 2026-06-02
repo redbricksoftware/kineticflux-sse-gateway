@@ -19,18 +19,50 @@ import { KFLogger } from '@kineticflux/logger';
  * Fails CLOSED: any misconfiguration, network error, non-2xx, or unparseable
  * body resolves to `null` (treated as "not owned" by the controller → 403).
  */
+
+/** Shape for entries in the in-memory ownership cache. */
+interface CacheEntry {
+  org: string | null;
+  expiresAt: number;
+}
+
 @Injectable()
 export class RunOwnershipService {
   /** Per-request timeout for the internal call. Override via env for slow envs. */
   private readonly timeoutMs = Number(process.env.SVC_INTERNAL_TIMEOUT_MS ?? 5000);
+
+  /**
+   * Positive-hit TTL: run→org is immutable once assigned, so 5 minutes is safe.
+   * Override via SVC_RUN_OWNER_CACHE_TTL_MS.
+   */
+  private readonly cacheTtlMs = Number(process.env.SVC_RUN_OWNER_CACHE_TTL_MS ?? 5 * 60 * 1000);
+
+  /**
+   * Negative-hit TTL: don't pin a not-yet-existing run forever — it may be
+   * created soon after the first miss. Override via SVC_RUN_OWNER_NEG_CACHE_TTL_MS.
+   */
+  private readonly negCacheTtlMs = Number(process.env.SVC_RUN_OWNER_NEG_CACHE_TTL_MS ?? 5000);
+
+  /** Cap to bound memory usage in long-running gateway processes. */
+  private static readonly CACHE_MAX_SIZE = 10_000;
+
+  /** In-memory TTL cache: flowRunId → { org, expiresAt }. */
+  private readonly cache = new Map<string, CacheEntry>();
 
   constructor(private readonly logger: KFLogger) {}
 
   /**
    * Returns the run's organizationId, or `null` if the run does not exist or the
    * ownership lookup could not be completed (fail-closed).
+   *
+   * Results are cached: positive for `cacheTtlMs` (run→org is immutable),
+   * negative for `negCacheTtlMs` so a not-yet-existing run isn't pinned.
+   *
+   * @param flowRunId  UUID of the flow run.
+   * @param requestId  Optional correlation id threaded from the HTTP request.
+   *                   When omitted a fresh UUID is minted. NOT cache-keyed.
    */
-  async getRunOrg(flowRunId: string): Promise<string | null> {
+  async getRunOrg(flowRunId: string, requestId?: string): Promise<string | null> {
     const baseUrl = process.env.SVC_INTERNAL_URL;
     const token = process.env.SVC_INTERNAL_TOKEN;
     if (!baseUrl || !token) {
@@ -41,25 +73,51 @@ export class RunOwnershipService {
       return null;
     }
 
+    // OWN-2: reject baseUrls that carry a path component — `new URL(path, base)`
+    // would silently discard it when path is absolute, leading to wrong origins.
+    if (new URL(baseUrl).pathname !== '/') {
+      this.logger.error('Run-ownership check misconfigured: SVC_INTERNAL_URL must not contain a path component', { baseUrl });
+      return null;
+    }
+
+    // OWN-1: check the in-memory cache before making a network call.
+    const now = Date.now();
+    const cached = this.cache.get(flowRunId);
+    if (cached !== undefined && cached.expiresAt > now) {
+      return cached.org;
+    }
+
     const path = `/internal/runs/${encodeURIComponent(flowRunId)}/owner`;
     const url = new URL(path, baseUrl).toString();
-    const headers = this.buildHmacHeaders(token, 'GET', path);
+    const headers = this.buildHmacHeaders(token, 'GET', path, requestId);
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       const resp = await fetch(url, { method: 'GET', headers, signal: controller.signal });
-      if (resp.status === 404) return null;
+      if (resp.status === 404) {
+        // Run does not exist yet — cache with the short negative TTL.
+        this.storeCache(flowRunId, null, now + this.negCacheTtlMs);
+        return null;
+      }
       if (!resp.ok) {
-        this.logger.warn('Run-ownership check returned non-2xx', { status: resp.status });
+        // OWN-4/SEC-2: distinguish 401 (HMAC / token mismatch) from other failures.
+        if (resp.status === 401) {
+          this.logger.warn('Run-ownership check unauthorized (token mismatch or clock skew >30s/+5s)', { status: resp.status });
+        } else {
+          this.logger.warn('Run-ownership check returned non-2xx', { status: resp.status });
+        }
         return null;
       }
       const body = (await resp.json()) as { organizationId?: unknown };
-      return typeof body.organizationId === 'string' ? body.organizationId : null;
+      const org = typeof body.organizationId === 'string' ? body.organizationId : null;
+      // Positive hits cached for the long TTL; unexpected-shape null uses short TTL.
+      this.storeCache(flowRunId, org, now + (org !== null ? this.cacheTtlMs : this.negCacheTtlMs));
+      return org;
     } catch (err) {
       // Never log the token or full URL (which would also be safe here, but keep
       // the surface minimal). KFLogger redacts credential-shaped keys regardless.
-      this.logger.warn('Run-ownership check failed', { err });
+      this.logger.warn('Run-ownership check failed (fetch/parse error)', { err });
       return null;
     } finally {
       clearTimeout(timer);
@@ -67,18 +125,38 @@ export class RunOwnershipService {
   }
 
   /**
+   * Inserts an entry into the cache. Before inserting, sweeps expired entries
+   * to bound memory growth. If the map is still at/above the hard cap after the
+   * sweep, clears it entirely (prefer a cold cache over unbounded growth).
+   */
+  private storeCache(flowRunId: string, org: string | null, expiresAt: number): void {
+    const now = Date.now();
+    // Sweep expired entries first.
+    for (const [key, entry] of this.cache) {
+      if (entry.expiresAt <= now) {
+        this.cache.delete(key);
+      }
+    }
+    // Hard cap: if still at max after sweep, clear entirely.
+    if (this.cache.size >= RunOwnershipService.CACHE_MAX_SIZE) {
+      this.cache.clear();
+    }
+    this.cache.set(flowRunId, { org, expiresAt });
+  }
+
+  /**
    * v1 internal HMAC headers — canonical string `method\npath\ntimestamp`.
    * Mirrors runner/src/worker/hmacSigner.ts (v1 arm).
    */
-  private buildHmacHeaders(token: string, method: string, path: string): Record<string, string> {
+  private buildHmacHeaders(token: string, method: string, path: string, requestId?: string): Record<string, string> {
     const ts = String(Math.floor(Date.now() / 1000));
     const sig = createHmac('sha256', token).update(`${method}\n${path}\n${ts}`).digest('hex');
     return {
       Authorization: `Bearer ${token}`,
       'X-Internal-Timestamp': ts,
       'X-Internal-Signature': sig,
-      // Correlation id (not signed); aids tracing the internal call.
-      'X-Request-Id': randomUUID(),
+      // OWN-3: use caller-supplied requestId for correlation, or mint a fresh one.
+      'X-Request-Id': requestId ?? randomUUID(),
     };
   }
 }
