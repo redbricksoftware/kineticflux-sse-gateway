@@ -31,6 +31,14 @@ async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule, { bufferLogs: true });
   app.useLogger(logger);
 
+  // SSE-GW-12: helmet() with defaults provides useful hardening even for an
+  // API-only service (strips X-Powered-By, adds X-Content-Type-Options, etc.).
+  // This service returns only JSON and text/event-stream — never HTML — so the
+  // default CSP is a no-op for these content types. HSTS is managed at the
+  // TLS-terminating LB/edge; helmet's Strict-Transport-Security header is harmless
+  // behind a proxy (duplicate HSTS is additive, not conflicting) but should be
+  // confirmed against the deployment's edge config. No custom helmet config is
+  // required unless the edge strips/overrides these headers in a conflicting way.
   app.use(helmet()); // also strips X-Powered-By
   app.enableCors({
     origin: isDev ? true : origins, // strict allowlist in non-dev; no '*' reflection
