@@ -41,6 +41,14 @@ export class TokenValidatorService {
     // The access token carries one userPermissions entry per org the user has an
     // active membership in. NULL organizationId is the platform-level bucket and
     // never matches a real org route param, so it is filtered out.
+    // SSE-GW-5 (membership staleness): org membership is baked into the JWT at
+    // sign time and is NOT re-verified mid-stream. A revoked membership continues
+    // to be honored until the access token expires. svc defaults access-token TTL
+    // to 15 minutes (JWT_ACCESS_EXPIRES_IN, svc/src/auth/auth.module.ts). The
+    // run↔org ownership gate in the controller (SseFanoutController line 28) is the
+    // authoritative boundary — this check is defense-in-depth for user↔org binding.
+    // If the TTL is ever increased beyond 15 min, add a lightweight mid-stream
+    // re-check (e.g. on each heartbeat tick via the /internal channel).
     const organizationIds = (payload.userPermissions ?? []).map((e) => e.organizationId).filter((id): id is string => typeof id === 'string' && id.length > 0);
 
     return { userId, organizationIds };
