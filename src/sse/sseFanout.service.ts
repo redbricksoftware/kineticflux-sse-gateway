@@ -5,7 +5,24 @@ import { KFLogger } from '@kineticflux/logger';
 import { runEventsChannel } from '../constants.js';
 import { SUBSCRIBER_REDIS, COMMAND_REDIS } from '../redis/tokens.js';
 
-type Writer = (channel: string, message: string) => void;
+/**
+ * Pre-parsed per-message context passed from the dispatcher to every writer.
+ * Parsed and encoded ONCE per published message (SSE-GW-3) rather than once
+ * per writer, so fan-out to N concurrent viewers costs one JSON.parse + one
+ * frame build regardless of viewer count.
+ */
+interface ParsedFrame {
+  /** The raw runId from the payload (used for the per-writer guard). */
+  msgRunId: string;
+  /** Pre-sanitised event type (CR/LF stripped, fallback 'message'). */
+  safeType: string;
+  /** Prebuilt SSE frame string ready to write. */
+  frame: string;
+  /** True when this is the run-finished sentinel (triggers cleanup). */
+  isFinished: boolean;
+}
+
+type Writer = (ch: string, pf: ParsedFrame) => void;
 
 /**
  * Extract the numeric result from the first slot of a multi().exec() result (incr).
@@ -41,10 +58,35 @@ export class SseFanoutService implements OnModuleInit {
 
   onModuleInit(): void {
     // SSE-2: exactly ONE 'message' listener for the whole gateway; dispatch by channel.
+    // SSE-GW-3: JSON.parse + frame build happen ONCE per published message here, not
+    // once per writer, so fan-out to N viewers costs O(1) parse regardless of N.
     this.subscriber.on('message', (ch: string, message: string) => {
       const set = this.channels.get(ch);
       if (!set) return;
-      for (const writer of set) writer(ch, message);
+
+      // Parse once — a malformed payload is discarded here rather than per-writer.
+      let parsed: { type?: unknown; runId?: unknown } | undefined;
+      try {
+        parsed = JSON.parse(message) as { type?: unknown; runId?: unknown };
+      } catch {
+        this.logger.warn('Unparseable SSE message (dispatcher)', { channel: ch, byteLength: message.length });
+        return;
+      }
+
+      // SSE-GW-9: guard undefined/non-string type; fallback to 'message'.
+      const rawType = typeof parsed.type === 'string' && parsed.type ? parsed.type : 'message';
+      // Defensive multi-line re-encoding: svc publishes single-line JSON.stringify output
+      // so this branch is effectively dead in practice; the real injection guard is the
+      // safeType CR/LF strip below. (SSE-GW-13)
+      const safeType = rawType.replace(/[\r\n]/g, '');
+      const safeData = message.replace(/\r?\n/g, '\ndata: ');
+      // No `id:` line — see SSE-GW-2 comment in the writer below.
+      const frame = `event: ${safeType}\ndata: ${safeData}\n\n`;
+      const isFinished = parsed.type === 'run-finished';
+      const msgRunId = typeof parsed.runId === 'string' ? parsed.runId : '';
+
+      const pf: ParsedFrame = { msgRunId, safeType, frame, isFinished };
+      for (const writer of set) writer(ch, pf);
     });
   }
 
@@ -96,26 +138,19 @@ export class SseFanoutService implements OnModuleInit {
       }, this.idleTimeoutMs);
     };
 
-    const writer: Writer = (ch, message) => {
+    const writer: Writer = (ch, pf) => {
       if (ch !== channel) return; // defensive; dispatcher already keys by channel
-      try {
-        const parsed = JSON.parse(message) as { type: string; runId: string };
-        if (parsed.runId !== runId) return;
-        resetIdleTimer(); // a real run event keeps the connection alive
-        const safeType = String(parsed.type).replace(/[\r\n]/g, '');
-        const safeData = message.replace(/\r?\n/g, '\ndata: '); // multi-line SSE encoding preserves JSON
-        // No `id:` line is emitted — Redis pub/sub is fire-and-forget; Last-Event-ID
-        // reconnect resume is not supported. Missed events during reconnects must be
-        // reconciled via a run-status re-fetch on stream end. The web client performs
-        // this reconciliation: on stream close/error it invalidates the run-status
-        // query via queryClient.invalidateQueries, so the UI self-corrects within one
-        // polling cycle. Implementing true resume (Redis Streams + XADD/XREAD with id:
-        // frames) is tracked as a follow-up (see SSE-GW-2).
-        if (!res.writableEnded) res.write(`event: ${safeType}\ndata: ${safeData}\n\n`); // SSE-5
-        if (parsed.type === 'run-finished') void cleanup();
-      } catch {
-        this.logger.warn('Unparseable SSE message', { channel, byteLength: message.length });
-      }
+      if (pf.msgRunId !== runId) return; // defense-in-depth: runId guard (channels already isolate)
+      resetIdleTimer(); // a real run event keeps the connection alive
+      // No `id:` line is emitted — Redis pub/sub is fire-and-forget; Last-Event-ID
+      // reconnect resume is not supported. Missed events during reconnects must be
+      // reconciled via a run-status re-fetch on stream end. The web client performs
+      // this reconciliation: on stream close/error it invalidates the run-status
+      // query via queryClient.invalidateQueries, so the UI self-corrects within one
+      // polling cycle. Implementing true resume (Redis Streams + XADD/XREAD with id:
+      // frames) is tracked as a follow-up (see SSE-GW-2).
+      if (!res.writableEnded) res.write(pf.frame); // SSE-5
+      if (pf.isFinished) void cleanup();
     };
 
     const cleanup = async (): Promise<void> => {

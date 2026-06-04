@@ -211,6 +211,67 @@ describe('SseFanoutService', () => {
     expect(frame).not.toMatch(/event: run-finished\ndata: injected/);
   });
 
+  // ── SSE-GW-9: undefined/non-string type fallback ─────────────────────────────
+  it('SSE-GW-9: missing/non-string type produces event: message (not event: undefined/null/123)', async () => {
+    const res = makeRes();
+    const runId = 'run-undef-type';
+    void service.subscribe(runId, 'org-abc', asResponse(res));
+    await flush();
+
+    // No type field — should produce `event: message`
+    redis.emit('message', runEventsChannel(runId), JSON.stringify({ runId }));
+    await flush();
+    expect(res._written.some((f) => f.startsWith('event: message\n'))).toBe(true);
+    expect(res._written.every((f) => !f.startsWith('event: undefined'))).toBe(true);
+
+    // null type — should also produce `event: message`
+    const beforeNull = res._written.length;
+    redis.emit('message', runEventsChannel(runId), JSON.stringify({ type: null, runId }));
+    await flush();
+    const newFramesNull = res._written.slice(beforeNull);
+    expect(newFramesNull.every((f) => !f.startsWith('event: null'))).toBe(true);
+    expect(newFramesNull.some((f) => f.startsWith('event: message\n'))).toBe(true);
+
+    // numeric type — should also produce `event: message`
+    const beforeNum = res._written.length;
+    redis.emit('message', runEventsChannel(runId), JSON.stringify({ type: 123, runId }));
+    await flush();
+    const newFramesNum = res._written.slice(beforeNum);
+    expect(newFramesNum.every((f) => !f.startsWith('event: 123'))).toBe(true);
+    expect(newFramesNum.some((f) => f.startsWith('event: message\n'))).toBe(true);
+  });
+
+  // ── SSE-GW-3: parse-once per dispatch ────────────────────────────────────────
+  it('SSE-GW-3: JSON.parse is called once per published message even with multiple viewers', async () => {
+    const parseSpy = jest.spyOn(JSON, 'parse');
+
+    const resA = makeRes();
+    const resB = makeRes();
+    const resC = makeRes();
+    void service.subscribe('run-po', 'org-abc', asResponse(resA));
+    await flush();
+    void service.subscribe('run-po', 'org-abc', asResponse(resB));
+    await flush();
+    void service.subscribe('run-po', 'org-abc', asResponse(resC));
+    await flush();
+
+    parseSpy.mockClear(); // reset after subscribe setup
+
+    redis.emit('message', runEventsChannel('run-po'), JSON.stringify({ type: 'vertex-started', runId: 'run-po' }));
+    await flush();
+
+    // All three viewers received the frame.
+    expect(resA._written.some((f) => f.includes('vertex-started'))).toBe(true);
+    expect(resB._written.some((f) => f.includes('vertex-started'))).toBe(true);
+    expect(resC._written.some((f) => f.includes('vertex-started'))).toBe(true);
+
+    // JSON.parse was called exactly once for the one published message.
+    const parseCalls = parseSpy.mock.calls.filter(([arg]) => typeof arg === 'string' && (arg as string).includes('vertex-started'));
+    expect(parseCalls).toHaveLength(1);
+
+    parseSpy.mockRestore();
+  });
+
   it('unsubscribes and ends response on run-finished event', async () => {
     const res = makeRes();
     void service.subscribe('run-456', 'org-abc', asResponse(res));
@@ -303,7 +364,7 @@ describe('SseFanoutService', () => {
     await flush();
 
     expect(logger.warn).toHaveBeenCalledWith(
-      'Unparseable SSE message',
+      'Unparseable SSE message (dispatcher)',
       expect.objectContaining({
         channel: 'kf:run:run-bad',
         byteLength: 'not-json{'.length,
