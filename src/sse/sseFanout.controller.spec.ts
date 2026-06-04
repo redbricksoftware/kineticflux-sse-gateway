@@ -5,7 +5,7 @@ import type { SseFanoutService } from './sseFanout.service.js';
 import type { RunOwnershipService } from './runOwnership.service.js';
 
 function makeReq(user: { userId: string; organizationIds: string[] }): Request {
-  return { user } as unknown as Request;
+  return { user, headers: {} } as unknown as Request;
 }
 
 const res = {} as Response;
@@ -39,7 +39,7 @@ describe('SseFanoutController (CRIT-G1: run↔org ownership gate)', () => {
 
     await expect(controller.stream(orgA, runId, req, res)).rejects.toBeInstanceOf(ForbiddenException);
 
-    expect(ownership.getRunOrg).toHaveBeenCalledWith(runId);
+    expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA);
     expect(fanout.subscribe).not.toHaveBeenCalled();
   });
 
@@ -48,6 +48,7 @@ describe('SseFanoutController (CRIT-G1: run↔org ownership gate)', () => {
     ownership.getRunOrg.mockResolvedValueOnce(null);
 
     await expect(controller.stream(orgA, runId, req, res)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA);
     expect(fanout.subscribe).not.toHaveBeenCalled();
   });
 
@@ -57,7 +58,7 @@ describe('SseFanoutController (CRIT-G1: run↔org ownership gate)', () => {
 
     await controller.stream(orgA, runId, req, res);
 
-    expect(ownership.getRunOrg).toHaveBeenCalledWith(runId);
+    expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA);
     expect(fanout.subscribe).toHaveBeenCalledWith(runId, orgA, res);
   });
 });
