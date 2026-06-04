@@ -25,14 +25,25 @@ interface ParsedFrame {
 type Writer = (ch: string, pf: ParsedFrame) => void;
 
 /**
+ * Result from extractIncrResult: the numeric slot value plus an error flag.
+ * SSE-GW-8: The error flag surfaces when the Redis INCR slot is unreadable so
+ * callers can log a WARN (cap is disabled for this connection; fail-open).
+ */
+interface IncrResult {
+  value: number;
+  error: boolean;
+}
+
+/**
  * Extract the numeric result from the first slot of a multi().exec() result (incr).
  * Guards the per-command error slot: a non-null error (or a null exec result) is
  * treated as 0 so the connection is allowed rather than wrongly 429'd on a Redis hiccup.
+ * Returns { value: 0, error: true } when the result is unreadable (SSE-GW-8).
  */
-function extractIncrResult(execResult: [error: Error | null, result: unknown][] | null): number {
+function extractIncrResult(execResult: [error: Error | null, result: unknown][] | null): IncrResult {
   const entry = execResult?.[0];
-  if (!entry || entry[0] !== null) return 0;
-  return Number(entry[1] ?? 0);
+  if (!entry || entry[0] !== null) return { value: 0, error: true };
+  return { value: Number(entry[1] ?? 0), error: false };
 }
 
 @Injectable()
@@ -98,7 +109,15 @@ export class SseFanoutService implements OnModuleInit {
       .incr(slotKey)
       .expire(slotKey, 60 * 60)
       .exec();
-    const current = extractIncrResult(execResult);
+    const incrResult = extractIncrResult(execResult);
+    // SSE-GW-8: When the Redis INCR slot is unreadable (Redis hiccup during multi/exec),
+    // extractIncrResult returns { value: 0, error: true } and the connection is admitted
+    // (fail-open) rather than wrongly 429'd. Log a WARN so operators see the per-org
+    // cap is inactive under Redis stress.
+    if (incrResult.error) {
+      this.logger.warn('SSE per-org slot INCR returned error; rate-limit cap disabled for this connection', { orgId });
+    }
+    const current = incrResult.value;
     if (current > this.perOrgLimit) {
       await this.command.decr(slotKey);
       res.statusCode = 429;

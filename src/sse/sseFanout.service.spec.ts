@@ -284,6 +284,40 @@ describe('SseFanoutService', () => {
     expect(res.end).toHaveBeenCalled();
   });
 
+  // ── SSE-GW-8: INCR error → WARN + fail-open ──────────────────────────────────
+  it('SSE-GW-8: logs WARN and admits connection (fail-open) when multi().exec() returns an error slot', async () => {
+    const command3 = makeCommandRedis();
+    // Override multi to simulate a Redis error on the INCR slot
+    command3.multi.mockImplementationOnce(() => {
+      const pipeline = {
+        incr: () => pipeline,
+        expire: () => pipeline,
+        exec: () =>
+          Promise.resolve([
+            [new Error('Redis EXECABORT'), null], // error slot
+            [null, 1],
+          ]),
+      };
+      return pipeline;
+    });
+    const logger3 = makeLogger();
+    const { service: svc3 } = await buildService({ command: command3, logger: logger3 });
+
+    const res = makeRes();
+    await svc3.subscribe('run-gw8', 'org-gw8', asResponse(res));
+    await flush();
+
+    // WARN must be emitted with orgId context.
+    expect(logger3.warn).toHaveBeenCalledWith(
+      expect.stringContaining('slot INCR returned error'),
+      expect.objectContaining({ orgId: 'org-gw8' }),
+    );
+
+    // Connection is admitted (fail-open) — not 429'd.
+    expect(res.statusCode).toBe(200);
+    expect(res.end).not.toHaveBeenCalled(); // not ended (still open)
+  });
+
   it('uses Redis multi pipeline for the per-org slot and 429s over limit (LOW-4 + SSE-4)', async () => {
     process.env.SSE_PER_ORG_LIMIT = '50';
     const command2 = makeCommandRedis();
