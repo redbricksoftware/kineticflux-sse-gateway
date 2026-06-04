@@ -1,4 +1,4 @@
-import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken } from './bootValidation.js';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv } from './bootValidation.js';
 
 describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('allows any value in development', () => {
@@ -47,6 +47,30 @@ describe('validateSvcInternalToken (CRIT-G1: run-ownership check needs the inter
   });
   it('allows a present token outside development', () => {
     expect(() => validateSvcInternalToken('an-internal-token', 'production')).not.toThrow();
+  });
+});
+
+describe('validateNumericEnv (SSE-GW-11/SSE-GW-7: boot-time numeric env validation)', () => {
+  it('returns the defaultVal when the env var is undefined', () => {
+    expect(validateNumericEnv('X', undefined, 5)).toBe(5);
+  });
+  it('returns the defaultVal when the env var is empty string', () => {
+    expect(validateNumericEnv('X', '', 5)).toBe(5);
+  });
+  it('returns the parsed number for a valid positive finite value', () => {
+    expect(validateNumericEnv('X', '1000', 5)).toBe(1000);
+  });
+  it('throws for a non-numeric value (NaN guard)', () => {
+    expect(() => validateNumericEnv('X', 'abc', 5)).toThrow(/X must be a positive finite number/);
+  });
+  it('throws for zero (non-positive guard)', () => {
+    expect(() => validateNumericEnv('X', '0', 5)).toThrow(/X must be a positive finite number/);
+  });
+  it('throws for a negative value', () => {
+    expect(() => validateNumericEnv('X', '-100', 5)).toThrow(/X must be a positive finite number/);
+  });
+  it('throws for Infinity', () => {
+    expect(() => validateNumericEnv('X', 'Infinity', 5)).toThrow(/X must be a positive finite number/);
   });
 });
 

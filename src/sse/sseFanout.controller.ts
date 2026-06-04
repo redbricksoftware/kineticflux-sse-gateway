@@ -24,7 +24,7 @@ export class SseFanoutController {
     // supplying org-B's run UUID. Resolve the run's owner authoritatively (svc
     // DB via the internal channel) and reject on mismatch / unknown run. This
     // runs BEFORE subscribe so no SSE headers are committed on rejection.
-    const runOrg = await this.runOwnership.getRunOrg(flowRunId);
+    const runOrg = await this.runOwnership.getRunOrg(flowRunId, req.headers['x-request-id'] as string | undefined, orgId);
     if (runOrg === null || runOrg !== orgId) throw new ForbiddenException();
 
     await this.fanout.subscribe(flowRunId, orgId, res);

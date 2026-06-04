@@ -241,6 +241,51 @@ describe('RunOwnershipService', () => {
     expect(logger.warn).toHaveBeenCalledWith('Run-ownership check returned non-2xx', expect.objectContaining({ status: 500 }));
   });
 
+  // ── SSE-GW-7: per-org miss-rate limiter ──────────────────────────────────
+  it('SSE-GW-7: suppresses fetch after maxMissesPerWindow distinct non-owned UUIDs from same org', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '5';
+    process.env.SVC_RUN_OWNER_MISS_WINDOW_MS = '60000';
+    const limitedService = new RunOwnershipService(logger as unknown as KFLogger);
+
+    // Each call returns 404 (cache miss each time since each UUID is distinct).
+    fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) });
+
+    const orgId = 'org-probe-1111-1111-1111-111111111111';
+    const results: Array<string | null> = [];
+    for (let i = 0; i < 25; i++) {
+      const uuid = `${i.toString().padStart(8, '0')}-0000-0000-0000-000000000000`;
+      results.push(await limitedService.getRunOrg(uuid, undefined, orgId));
+    }
+
+    // Fetch should have been called at most maxMissesPerWindow (5) times.
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    // All 25 results should be null (either 404 or rate-limited → null).
+    expect(results.every((r) => r === null)).toBe(true);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+    delete process.env.SVC_RUN_OWNER_MISS_WINDOW_MS;
+  });
+
+  it('SSE-GW-7: cache-miss rate-limit does NOT apply to positive cache hits', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '1'; // only 1 miss allowed
+    const strictService = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+
+    const orgId = 'org-cached-1111-1111-1111-111111111111';
+    // First call: cache miss → fetch allowed (1st miss).
+    const first = await strictService.getRunOrg(RUN, undefined, orgId);
+    expect(first).toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Second call for same UUID: cache HIT → limiter not checked, no fetch.
+    const second = await strictService.getRunOrg(RUN, undefined, orgId);
+    expect(second).toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(1); // still 1
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
   // ── SEC-3: HMAC wire-format contract test ─────────────────────────────────
   //
   // This oracle MIRRORS `svc/src/artifacts/guards/hmac-verifier.ts`.

@@ -43,6 +43,24 @@ export function validateSvcInternalToken(token: string | undefined, nodeEnv = pr
 }
 
 /**
+ * Validates a numeric environment variable at boot-time. Returns the parsed value
+ * when valid, or throws if the value is non-empty and non-finite-positive.
+ *
+ * Used to guard tuning vars (heartbeat/idle/timeout/rate-limit env) so a typo'd
+ * value causes a clear boot failure rather than a silent NaN-interval busy-loop.
+ *
+ * SSE-GW-7/SSE-GW-11: numeric env validation at boot.
+ */
+export function validateNumericEnv(name: string, value: string | undefined, defaultVal: number): number {
+  if (value === undefined || value === '') return defaultVal;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`${name} must be a positive finite number, got: ${JSON.stringify(value)}`);
+  }
+  return n;
+}
+
+/**
  * Parses + requires CORS_ALLOWED_ORIGINS outside development. Returns the
  * trimmed, non-empty origin list (empty in dev). No '*' reflection.
  */

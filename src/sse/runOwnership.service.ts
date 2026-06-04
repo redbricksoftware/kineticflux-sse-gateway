@@ -27,6 +27,12 @@ interface CacheEntry {
   expiresAt: number;
 }
 
+/** Per-org miss-counter entry for the SSE-GW-7 rate-limiter. */
+interface MissCounter {
+  count: number;
+  windowStart: number;
+}
+
 @Injectable()
 export class RunOwnershipService {
   /** Per-request timeout for the internal call. Override via env for slow envs. */
@@ -47,10 +53,47 @@ export class RunOwnershipService {
   /** Cap to bound memory usage in long-running gateway processes. */
   private static readonly CACHE_MAX_SIZE = 10_000;
 
+  // SSE-GW-7: Per-org miss-rate limiter. An authenticated org member who probes
+  // distinct non-owned run UUIDs drives one svc internal call per distinct miss
+  // (the 5s negative TTL means each distinct UUID triggers a fresh fetch within
+  // its window). The limiter caps how many cache-miss fetches a single org can
+  // drive within a rolling window. This is in-process only — multi-replica
+  // deployments do not aggregate across instances; the per-instance advisory cap
+  // is acceptable given the SSE per-org connection limit is also per-instance.
+  private readonly maxMissesPerWindow = Number(process.env.SVC_RUN_OWNER_MAX_MISSES ?? 20);
+  private readonly missWindowMs = Number(process.env.SVC_RUN_OWNER_MISS_WINDOW_MS ?? 60_000);
+  /** orgId → { count, windowStart }. Pruned lazily on each access for the same org. */
+  private readonly orgMissCounters = new Map<string, MissCounter>();
+
   /** In-memory TTL cache: flowRunId → { org, expiresAt }. */
   private readonly cache = new Map<string, CacheEntry>();
 
   constructor(private readonly logger: KFLogger) {}
+
+  /**
+   * SSE-GW-7: Checks and increments the per-org miss counter. Returns false if the
+   * org has exceeded the miss-rate cap and the caller should short-circuit to null.
+   * Pass orgId only when doing a cache-miss fetch (not on positive cache hits).
+   */
+  private checkAndIncrMissRate(orgId: string): boolean {
+    const now = Date.now();
+    const entry = this.orgMissCounters.get(orgId);
+    if (!entry || now - entry.windowStart >= this.missWindowMs) {
+      // New window: reset counter.
+      this.orgMissCounters.set(orgId, { count: 1, windowStart: now });
+      return true; // allowed
+    }
+    if (entry.count >= this.maxMissesPerWindow) {
+      this.logger.warn('Run-ownership miss-rate limit reached; suppressing fetch (SSE-GW-7)', {
+        orgId,
+        misses: entry.count,
+        windowMs: this.missWindowMs,
+      });
+      return false; // rate-limited
+    }
+    entry.count += 1;
+    return true; // allowed
+  }
 
   /**
    * Returns the run's organizationId, or `null` if the run does not exist or the
@@ -62,8 +105,11 @@ export class RunOwnershipService {
    * @param flowRunId  UUID of the flow run.
    * @param requestId  Optional correlation id threaded from the HTTP request.
    *                   When omitted a fresh UUID is minted. NOT cache-keyed.
+   * @param orgId      Optional caller's org (used by the SSE-GW-7 miss-rate limiter).
+   *                   When supplied, cache-miss fetches are gated against the per-org
+   *                   cap; cache hits bypass the limiter.
    */
-  async getRunOrg(flowRunId: string, requestId?: string): Promise<string | null> {
+  async getRunOrg(flowRunId: string, requestId?: string, orgId?: string): Promise<string | null> {
     const baseUrl = process.env.SVC_INTERNAL_URL;
     const token = process.env.SVC_INTERNAL_TOKEN;
     if (!baseUrl || !token) {
@@ -97,6 +143,12 @@ export class RunOwnershipService {
     const cached = this.cache.get(flowRunId);
     if (cached !== undefined && cached.expiresAt > Date.now()) {
       return cached.org;
+    }
+
+    // SSE-GW-7: Gate cache-miss fetches against the per-org miss-rate limit.
+    // Cache hits (above) bypass the limiter — only non-cached lookups count.
+    if (orgId && !this.checkAndIncrMissRate(orgId)) {
+      return null; // rate-limited; fail-closed
     }
 
     const path = `/internal/runs/${encodeURIComponent(flowRunId)}/owner`;
