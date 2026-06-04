@@ -7,6 +7,17 @@ function makeClient(role: string, logger: KFLogger): Redis {
   const url = process.env.STREAM_REDIS_URL ?? process.env.REDIS_URL ?? 'redis://localhost:6379';
   const client = new Redis(url, { maxRetriesPerRequest: null, lazyConnect: false });
   client.on('error', (err) => logger.warn(`Redis ${role} error`, { err })); // observe, never crash
+  // SSE-GW-14: Emit a WARN on reconnect so event gaps are observable in logs/metrics.
+  // ioredis auto-resubscribes dynamically-added SUBSCRIBE channels on reconnect
+  // (via autoResendUnfulfilledCommands=true default), so the channel set is restored
+  // without manual re-subscription. Events published DURING the reconnect window are
+  // still lost (fire-and-forget pub/sub) — see SSE-GW-2 for the gap and mitigation.
+  client.on('reconnecting', () => {
+    logger.warn(`Redis ${role} reconnecting — events published during reconnect window will be lost (see SSE-GW-2)`, { client: role });
+  });
+  client.on('ready', () => {
+    logger.log(`Redis ${role} ready (re-subscriptions auto-applied by ioredis)`, { client: role });
+  });
   return client;
 }
 
