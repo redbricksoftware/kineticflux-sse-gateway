@@ -362,6 +362,40 @@ describe('SseFanoutService', () => {
     expect(redis.listenerCount('message')).toBe(1);
   });
 
+  // ── SSE-GW-1: close registered before subscribe await ────────────────────────
+  it('SSE-GW-1: cleanup runs and slot is DECR\'d when client disconnects during await subscribe', async () => {
+    // Make subscribe pend until we fire the close event mid-await.
+    let resolveSubscribe!: () => void;
+    redis.subscribe.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSubscribe = resolve;
+        }),
+    );
+
+    const res = makeRes();
+    // Start subscribe — it will block on the pending subscribe promise.
+    const subscribePromise = service.subscribe('run-gw1', 'org-abc', asResponse(res));
+
+    // Drain the microtasks up to (but not including) the subscribe resolution.
+    await Promise.resolve();
+
+    // Client disconnects while subscribe is still awaiting.
+    res.emit('close');
+
+    // Let cleanup's decr (and any other microtasks) settle.
+    await flush();
+
+    // Now allow subscribe to complete — cleanup should NOT double-decr.
+    resolveSubscribe();
+    await subscribePromise;
+    await flush();
+
+    // Slot must be DECR'd exactly once (no double-decrement).
+    expect(command.decr).toHaveBeenCalledWith('sse:conn:org-abc');
+    expect(command.decr).toHaveBeenCalledTimes(1);
+  });
+
   // ── subscribe-failure rollback (Task B review #4) ────────────────────────────
   it('rolls back the slot + channel and ends the response when the first-writer SUBSCRIBE rejects', async () => {
     redis.subscribe.mockRejectedValueOnce(new Error('redis down'));

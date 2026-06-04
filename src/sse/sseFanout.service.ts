@@ -78,6 +78,15 @@ export class SseFanoutService implements OnModuleInit {
     // Boxed so the cleanup closure can reference the interval handle before setInterval is called.
     const hb: { timer?: ReturnType<typeof setInterval> } = {};
 
+    // SSE-GW-1: Register close/error handlers HERE — before any await — so a client
+    // that disconnects during `await subscriber.subscribe(channel)` still triggers
+    // cleanup(). cleanup() is idempotent (cleaned guard) and safe to call before the
+    // writer is added to the set (set?.delete is a no-op on a missing/empty set).
+    // `error` is wired alongside `close` because an abrupt socket error may emit
+    // `error` without a subsequent `close` in some Node/Express configurations.
+    res.on('close', () => void cleanup());
+    res.on('error', () => void cleanup());
+
     const resetIdleTimer = (): void => {
       if (cleaned) return;
       if (idleTimer) clearTimeout(idleTimer);
@@ -151,7 +160,5 @@ export class SseFanoutService implements OnModuleInit {
       if (!res.writableEnded) res.write(': heartbeat\n\n');
     }, this.heartbeatMs);
     resetIdleTimer();
-
-    res.on('close', () => void cleanup());
   }
 }
