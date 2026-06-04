@@ -86,9 +86,9 @@ export class SseFanoutService implements OnModuleInit {
 
       // SSE-GW-9: guard undefined/non-string type; fallback to 'message'.
       const rawType = typeof parsed.type === 'string' && parsed.type ? parsed.type : 'message';
-      // Defensive multi-line re-encoding: svc publishes single-line JSON.stringify output
-      // so this branch is effectively dead in practice; the real injection guard is the
-      // safeType CR/LF strip below. (SSE-GW-13)
+      // SSE-GW-13: CR/LF strip is the real injection guard — svc publishes via
+      // JSON.stringify which produces single-line output, so the multi-line
+      // re-encoding in safeData is defensive-only and effectively dead in practice.
       const safeType = rawType.replace(/[\r\n]/g, '');
       const safeData = message.replace(/\r?\n/g, '\ndata: ');
       // No `id:` line — see SSE-GW-2 comment in the writer below.
