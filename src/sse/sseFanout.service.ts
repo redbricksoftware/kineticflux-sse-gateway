@@ -104,6 +104,13 @@ export class SseFanoutService implements OnModuleInit {
         resetIdleTimer(); // a real run event keeps the connection alive
         const safeType = String(parsed.type).replace(/[\r\n]/g, '');
         const safeData = message.replace(/\r?\n/g, '\ndata: '); // multi-line SSE encoding preserves JSON
+        // No `id:` line is emitted — Redis pub/sub is fire-and-forget; Last-Event-ID
+        // reconnect resume is not supported. Missed events during reconnects must be
+        // reconciled via a run-status re-fetch on stream end. The web client performs
+        // this reconciliation: on stream close/error it invalidates the run-status
+        // query via queryClient.invalidateQueries, so the UI self-corrects within one
+        // polling cycle. Implementing true resume (Redis Streams + XADD/XREAD with id:
+        // frames) is tracked as a follow-up (see SSE-GW-2).
         if (!res.writableEnded) res.write(`event: ${safeType}\ndata: ${safeData}\n\n`); // SSE-5
         if (parsed.type === 'run-finished') void cleanup();
       } catch {
