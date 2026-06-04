@@ -26,6 +26,10 @@ export class TokenValidatorService {
     let payload: AccessTokenClaims;
     try {
       // Verifies HMAC signature + expiry locally with svc's JWT_ACCESS_SECRET (svc's access-token secret).
+      // SSE-GW-4: No `issuer`/`audience` verified here because svc does not stamp
+      // those claims on access tokens (confirmed in auth.service.ts buildSession).
+      // The dedicated-secret separation (JWT_ACCESS_SECRET ≠ JWT_REFRESH_SECRET) is
+      // the primary control. When svc adds iss/aud, add verifyAsync options here.
       payload = await this.jwt.verifyAsync<AccessTokenClaims>(token);
     } catch {
       throw new UnauthorizedException();

@@ -25,7 +25,14 @@ import { SERVICE_NAME } from './constants.js';
       // Refresh tokens use a DIFFERENT secret (JWT_REFRESH_SECRET) so they can never
       // be replayed here.
       secret: process.env.JWT_ACCESS_SECRET ?? (process.env.NODE_ENV === 'development' ? 'dev-access-secret' : undefined),
-      verifyOptions: { algorithms: ['HS256'] }, // SEC-4: pin algorithm
+      // Security assumption (SSE-GW-4): svc does NOT stamp `iss` or `aud` on access
+      // tokens (confirmed: auth.service.ts signAsync only carries sub/username/
+      // tokenVersion/userPermissions/expiresIn). Until svc adds those claims, adding
+      // `issuer`/`audience` here would reject every valid token. The dedicated-secret
+      // separation (JWT_ACCESS_SECRET != JWT_REFRESH_SECRET) is the primary control
+      // preventing cross-type token replay. When svc starts stamping iss/aud, add
+      // `issuer` and `audience` fields below alongside algorithms to tighten the gate.
+      verifyOptions: { algorithms: ['HS256'] }, // SEC-4: pin algorithm; add issuer/audience once svc stamps them
     }),
   ],
   controllers: [HealthController, SseFanoutController],
