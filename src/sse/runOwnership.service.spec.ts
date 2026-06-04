@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import type { KFLogger } from '@kineticflux/logger';
 import { RunOwnershipService } from './runOwnership.service.js';
 
@@ -64,16 +64,22 @@ describe('RunOwnershipService', () => {
     expect(init.method).toBe('GET');
   });
 
-  it('sends a Bearer SVC_INTERNAL_TOKEN and a valid v1 HMAC signature', async () => {
+  it('sends a Bearer SVC_INTERNAL_TOKEN and a valid v2 HMAC signature', async () => {
     fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
     await service.getRunOrg(RUN);
     const init = fetchMock.mock.calls[0][1];
     const headers = init.headers;
 
     expect(headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    expect(headers['X-Internal-Sig-Version']).toBe('2');
     const ts = headers['X-Internal-Timestamp'];
+    const nonce = headers['X-Internal-Nonce'];
+    expect(typeof nonce).toBe('string');
+    expect(nonce.length).toBe(32); // 16 bytes hex
     const path = `/internal/runs/${RUN}/owner`;
-    const expected = createHmac('sha256', TOKEN).update(`GET\n${path}\n${ts}`).digest('hex');
+    // v2 canonical: method\npath\nts\nnonce\nsha256hex(body); body is '' for the GET probe
+    const bodyHash = createHash('sha256').update('').digest('hex');
+    const expected = createHmac('sha256', TOKEN).update(`GET\n${path}\n${ts}\n${nonce}\n${bodyHash}`).digest('hex');
     expect(headers['X-Internal-Signature']).toBe(expected);
     // timestamp is a recent unix-seconds value
     expect(Math.abs(Number(ts) - Math.floor(Date.now() / 1000))).toBeLessThan(5);
@@ -299,13 +305,17 @@ describe('RunOwnershipService', () => {
     const init = fetchMock.mock.calls[0][1];
     const headers = init.headers;
     const ts = headers['X-Internal-Timestamp'];
+    const nonce = headers['X-Internal-Nonce'];
     const path = `/internal/runs/${RUN}/owner`;
     const nowSec = Math.floor(Date.now() / 1000);
     const tsNum = Number(ts);
     expect(Number.isNaN(tsNum)).toBe(false);
     expect(nowSec - tsNum).toBeLessThanOrEqual(30); // svc MAX_AGE_SEC
     expect(tsNum - nowSec).toBeLessThanOrEqual(5); // svc MAX_FUTURE_SEC
-    const expected = createHmac('sha256', TOKEN).update(`GET\n${path}\n${ts}`).digest('hex');
+    expect(headers['X-Internal-Sig-Version']).toBe('2'); // svc rejects non-v2
+    // v2 canonical: method\npath\nts\nnonce\nsha256hex(body); GET probe body is ''
+    const bodyHash = createHash('sha256').update('').digest('hex');
+    const expected = createHmac('sha256', TOKEN).update(`GET\n${path}\n${ts}\n${nonce}\n${bodyHash}`).digest('hex');
     expect(headers['X-Internal-Signature']).toBe(expected);
     expect(headers.Authorization).toBe(`Bearer ${TOKEN}`);
   });

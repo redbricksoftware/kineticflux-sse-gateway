@@ -1,7 +1,7 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { KFLogger } from '@kineticflux/logger';
-import { internalHmacCanonicalString } from '@kineticflux/shared-dto/network';
+import { internalHmacCanonicalStringV2 } from '@kineticflux/shared-dto/network';
 
 /**
  * Resolves a flow run's owning organizationId so the SSE controller can gate
@@ -220,18 +220,27 @@ export class RunOwnershipService {
   }
 
   /**
-   * v1 internal HMAC headers — canonical string `method\npath\ntimestamp`, built
-   * via the shared `internalHmacCanonicalString` (SEC-3 single source of truth, the
-   * same helper svc's verifier and the runner signer use). Cannot drift from svc.
+   * v2 internal HMAC headers — canonical string
+   * `method\npath\ntimestamp\nnonce\nsha256hex(body)`, built via the shared
+   * `internalHmacCanonicalStringV2` (SEC-3 single source of truth, the same
+   * helper svc's verifier and the runner signer use). Cannot drift from svc.
+   *
+   * The ownership probe is always a bodyless GET, so the body hash is
+   * sha256(''); a fresh nonce is minted per request. (RE-1 cutover 2026-06-04 —
+   * svc verifies v2 only.)
    */
   private buildHmacHeaders(token: string, method: string, path: string, requestId?: string): Record<string, string> {
     const ts = String(Math.floor(Date.now() / 1000));
+    const nonce = randomBytes(16).toString('hex');
+    const bodyHash = createHash('sha256').update('').digest('hex');
     const sig = createHmac('sha256', token)
-      .update(internalHmacCanonicalString(method, path, ts))
+      .update(internalHmacCanonicalStringV2(method, path, ts, nonce, bodyHash))
       .digest('hex');
     return {
       Authorization: `Bearer ${token}`,
       'X-Internal-Timestamp': ts,
+      'X-Internal-Nonce': nonce,
+      'X-Internal-Sig-Version': '2',
       'X-Internal-Signature': sig,
       // OWN-3: use caller-supplied requestId for correlation, or mint a fresh one.
       'X-Request-Id': requestId ?? randomUUID(),
