@@ -151,6 +151,13 @@ export class RunOwnershipService {
       return null; // rate-limited; fail-closed
     }
 
+    // HMAC boundary note (SSE-GW-10): flowRunId is UUID-constrained by ParseUUIDPipe
+    // (controller), so encodeURIComponent produces an identical byte sequence to the raw
+    // UUID — no percent-encoding occurs. svc reconstructs the signed path from request.url's
+    // pathname (which URL-decodes on parse), so both sides are byte-identical for UUIDs.
+    // IF non-UUID ids are ever introduced, this derivation and svc's pathname extraction
+    // MUST be unified in a shared helper (internalHmacCanonicalString covers format,
+    // not path derivation). See SSE-GW-10.
     const path = `/internal/runs/${encodeURIComponent(flowRunId)}/owner`;
     // Build off the already-parsed (known-valid) origin so it cannot throw uncaught.
     const url = new URL(path, parsed).toString();
