@@ -266,7 +266,7 @@ describe('SseFanoutService', () => {
     expect(resC._written.some((f) => f.includes('vertex-started'))).toBe(true);
 
     // JSON.parse was called exactly once for the one published message.
-    const parseCalls = parseSpy.mock.calls.filter(([arg]) => typeof arg === 'string' && (arg as string).includes('vertex-started'));
+    const parseCalls = parseSpy.mock.calls.filter(([arg]) => typeof arg === 'string' && arg.includes('vertex-started'));
     expect(parseCalls).toHaveLength(1);
 
     parseSpy.mockRestore();
@@ -308,10 +308,7 @@ describe('SseFanoutService', () => {
     await flush();
 
     // WARN must be emitted with orgId context.
-    expect(logger3.warn).toHaveBeenCalledWith(
-      expect.stringContaining('slot INCR returned error'),
-      expect.objectContaining({ orgId: 'org-gw8' }),
-    );
+    expect(logger3.warn).toHaveBeenCalledWith(expect.stringContaining('slot INCR returned error'), expect.objectContaining({ orgId: 'org-gw8' }));
 
     // Connection is admitted (fail-open) — not 429'd.
     expect(res.statusCode).toBe(200);
@@ -458,7 +455,7 @@ describe('SseFanoutService', () => {
   });
 
   // ── SSE-GW-1: close registered before subscribe await ────────────────────────
-  it('SSE-GW-1: cleanup runs and slot is DECR\'d when client disconnects during await subscribe', async () => {
+  it("SSE-GW-1: cleanup runs and slot is DECR'd when client disconnects during await subscribe", async () => {
     // Make subscribe pend until we fire the close event mid-await.
     let resolveSubscribe!: () => void;
     redis.subscribe.mockImplementationOnce(
@@ -489,6 +486,54 @@ describe('SseFanoutService', () => {
     // Slot must be DECR'd exactly once (no double-decrement).
     expect(command.decr).toHaveBeenCalledWith('sse:conn:org-abc');
     expect(command.decr).toHaveBeenCalledTimes(1);
+  });
+
+  // sse-gateway-02-F3 / sse-gateway-01-F1: The heartbeat setInterval must NOT be
+  // created when the client disconnects during the first-writer subscribe await.
+  // Before the fix, execution continued past the `await subscriber.subscribe()` even
+  // after cleanup() ran, unconditionally creating a new setInterval that was never
+  // cleared — orphaning the timer and pinning the event loop.
+  it('sse-gateway-02-F3: does NOT create a heartbeat interval when client disconnects during await subscribe', async () => {
+    jest.useFakeTimers();
+    try {
+      const setIntervalSpy = jest.spyOn(global, 'setInterval');
+
+      let resolveSubscribe!: () => void;
+      const { service: svc, subscriber: sub, command: c } = await buildService();
+      sub.subscribe.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveSubscribe = resolve;
+          }),
+      );
+
+      const res = makeRes();
+      const subscribePromise = svc.subscribe('run-leak', 'org-abc', asResponse(res));
+
+      // Drain microtasks up to (but not including) the subscribe resolution.
+      await Promise.resolve();
+
+      // Client disconnects while subscribe is still awaiting.
+      res.emit('close');
+      await flush();
+
+      // Count setInterval calls BEFORE resolving subscribe.
+      const callsBefore = setIntervalSpy.mock.calls.length;
+
+      // Allow subscribe to complete (triggers the `if (cleaned) return;` guard).
+      resolveSubscribe();
+      await subscribePromise;
+      await flush();
+
+      // No new setInterval call should have been made after the close.
+      expect(setIntervalSpy.mock.calls.length).toBe(callsBefore);
+      // Cleanup decremented the slot.
+      expect(c.decr).toHaveBeenCalledWith('sse:conn:org-abc');
+
+      setIntervalSpy.mockRestore();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   // ── subscribe-failure rollback (Task B review #4) ────────────────────────────

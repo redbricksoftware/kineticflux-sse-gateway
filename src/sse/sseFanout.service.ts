@@ -215,6 +215,16 @@ export class SseFanoutService implements OnModuleInit {
       set.add(writer);
     }
 
+    // sse-gateway-02-F1 / sse-gateway-01-F1: Guard heartbeat + idle-timer setup
+    // against the race where the client disconnects WHILE `await subscriber.subscribe`
+    // was pending (first-writer branch above). In that case cleanup() already ran
+    // (close/error handlers are registered before the await), set `cleaned = true`,
+    // cleared hb.timer (still undefined at that point), and ended the response.
+    // Without this guard we would create a NEW setInterval after cleanup has already
+    // finished, and cleanup's `if (cleaned) return;` guard would prevent it from
+    // ever being cleared — orphaning the timer object and pinning the event loop.
+    if (cleaned) return;
+
     // Heartbeat keeps the connection observable; a comment frame (`:` prefix) is
     // ignored by EventSource but proves liveness to the client and proxies.
     hb.timer = setInterval(() => {
