@@ -24,6 +24,9 @@ describe('validateSvcInternalUrl (HIGH-3)', () => {
 });
 
 describe('validateJwtAccessSecret (SEC-1: aligns with svc JWT_ACCESS_SECRET)', () => {
+  // A 32+ char strong secret used by the happy-path assertions below.
+  const STRONG_SECRET = 'a'.repeat(48);
+
   it('allows a missing secret in development', () => {
     expect(() => validateJwtAccessSecret(undefined, 'development')).not.toThrow();
   });
@@ -31,8 +34,26 @@ describe('validateJwtAccessSecret (SEC-1: aligns with svc JWT_ACCESS_SECRET)', (
     expect(() => validateJwtAccessSecret(undefined, 'production')).toThrow(/JWT_ACCESS_SECRET/);
     expect(() => validateJwtAccessSecret('', 'production')).toThrow(/JWT_ACCESS_SECRET/);
   });
-  it('allows a present secret in production', () => {
-    expect(() => validateJwtAccessSecret('s3cret', 'production')).not.toThrow();
+  it('allows a strong (32+ char) secret in production', () => {
+    expect(() => validateJwtAccessSecret(STRONG_SECRET, 'production')).not.toThrow();
+    expect(() => validateJwtAccessSecret(STRONG_SECRET, 'staging')).not.toThrow();
+  });
+
+  // XC-jwt-cors-cookies-F4: parity with svc's assertJwtSecret secret-quality bar.
+  it('rejects a known-bad default literal in production-like envs', () => {
+    expect(() => validateJwtAccessSecret('dev-access-secret', 'production')).toThrow(/insecure default/i);
+    expect(() => validateJwtAccessSecret('changeme', 'staging')).toThrow(/insecure default/i);
+  });
+  it('rejects a too-short secret in production-like envs (<32 chars)', () => {
+    expect(() => validateJwtAccessSecret('s3cret', 'production')).toThrow(/at least 32 chars/i);
+    expect(() => validateJwtAccessSecret('a'.repeat(31), 'staging')).toThrow(/at least 32 chars/i);
+  });
+  it('only requires presence (not the quality bar) for non-production-like non-dev envs', () => {
+    // e.g. NODE_ENV=test or undefined: presence is enforced, but the
+    // known-bad/min-length bar is NOT — matching svc's isProductionLike gating.
+    expect(() => validateJwtAccessSecret('dev-access-secret', 'test')).not.toThrow();
+    expect(() => validateJwtAccessSecret('short', undefined)).not.toThrow();
+    expect(() => validateJwtAccessSecret(undefined, 'test')).toThrow(/JWT_ACCESS_SECRET/);
   });
 });
 

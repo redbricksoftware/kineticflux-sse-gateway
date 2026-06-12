@@ -1,4 +1,15 @@
 import { assertPublicUrlSync } from '@kineticflux/shared-dto/network';
+import { isProductionLike } from '@kineticflux/shared-dto/env/isProductionLike';
+
+/**
+ * Secret-quality bar shared with svc (svc/src/auth/services/authStartupAssertions.ts).
+ * Kept in sync by hand because shared-dto exposes no JWT-secret helper yet; if one is
+ * added there, both svc and the gateway should consume it so they can never diverge on
+ * what counts as an acceptable JWT_ACCESS_SECRET (XC-jwt-cors-cookies-F4 fix direction).
+ */
+const KNOWN_BAD_JWT_LITERALS: ReadonlySet<string> = new Set(['changeme', 'dev-access-secret', 'dev-refresh-secret', 'local-dev-access-secret', 'local-dev-refresh-secret']);
+
+const MIN_JWT_SECRET_LENGTH = 32;
 
 /**
  * Validates SVC_INTERNAL_URL: required + HTTPS + non-loopback in non-dev.
@@ -21,10 +32,26 @@ export function validateSvcInternalUrl(rawUrl: string | undefined, nodeEnv = pro
  * (svc/src/auth/auth.module.ts → ACCESS_TOKEN_SECRET_INJECT). A missing/empty secret
  * must fail boot rather than silently rejecting every token. Local dev may run without
  * it (the gateway defaults to svc's 'dev-access-secret' dev value — see app.module.ts).
+ *
+ * In production-like envs (production OR staging) the gateway additionally enforces the
+ * SAME secret-quality bar svc does — a known-bad-default blocklist (incl. 'dev-access-secret')
+ * plus a 32-char minimum — so the two can never diverge on what counts as an acceptable
+ * shared HMAC key. Defense-in-depth: svc already catches a weak shared secret, but the
+ * gateway is the second verifier of the very same tokens and should not boot with a weak
+ * verification key on its own (XC-jwt-cors-cookies-F4). The quality bar is gated on
+ * isProductionLike() (NOT all-non-development) so test/CI runs may still use a short or
+ * default secret, matching svc's gating exactly.
  */
 export function validateJwtAccessSecret(secret: string | undefined, nodeEnv = process.env.NODE_ENV): void {
   if (nodeEnv === 'development') return;
   if (!secret) throw new Error('JWT_ACCESS_SECRET is required outside development');
+  if (!isProductionLike(nodeEnv)) return;
+  if (KNOWN_BAD_JWT_LITERALS.has(secret)) {
+    throw new Error('JWT_ACCESS_SECRET is an insecure default value. Set it to a strong random secret matching svc in production.');
+  }
+  if (secret.length < MIN_JWT_SECRET_LENGTH) {
+    throw new Error(`JWT_ACCESS_SECRET must be at least ${MIN_JWT_SECRET_LENGTH} chars in production (got ${secret.length}).`);
+  }
 }
 
 /**
