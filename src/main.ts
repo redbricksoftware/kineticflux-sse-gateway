@@ -40,9 +40,15 @@ async function bootstrap(): Promise<void> {
   // confirmed against the deployment's edge config. No custom helmet config is
   // required unless the edge strips/overrides these headers in a conflicting way.
   app.use(helmet()); // also strips X-Powered-By
+  // sse-gateway-01-F4: the gateway authenticates EXCLUSIVELY via the
+  // `Authorization: Bearer` header (SseAuthGuard → TokenValidatorService); it reads
+  // no cookies and sets none. `credentials: true` would instruct browsers to send
+  // cookies/credentials — granting nothing this service uses while advertising a
+  // cookie-bearing trust model it does not have (and, with dev's `origin: true`,
+  // it is the wildcard+credentials combination CORS forbids). Keep the strict
+  // origin allowlist; do NOT set credentials unless/until a cookie is actually used.
   app.enableCors({
     origin: isDev ? true : origins, // strict allowlist in non-dev; no '*' reflection
-    credentials: true,
   });
 
   app.enableShutdownHooks();
