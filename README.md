@@ -39,6 +39,8 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `SVC_INTERNAL_TIMEOUT_MS` | no | `5000` | Run-ownership fetch timeout (ms) |
 | `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (not-found/error) ownership cache TTL (ms) |
+| `SVC_RUN_OWNER_MAX_MISSES` | no | `20` | Per-org cap on ownership cache-misses per window before getRunOrg short-circuits to 403 (miss-rate limiter) |
+| `SVC_RUN_OWNER_MISS_WINDOW_MS` | no | `60000` | Sliding window (ms) for the per-org `SVC_RUN_OWNER_MAX_MISSES` counter |
 | `NODE_ENV` | — | — | `development` relaxes JWT/URL/CORS validation + enables dev secret default |
 
 See `.env.example` for local-dev placeholder values.
