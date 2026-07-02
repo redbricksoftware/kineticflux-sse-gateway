@@ -53,11 +53,13 @@ The gateway authenticates run-ownership calls to svc using HMAC-SHA256 over a
 clock skew. If the gateway host's clock drifts beyond that window, every ownership check
 returns 401 and every SSE subscription 403s. Keep all hosts NTP-synced.
 
-### Membership staleness (SEC-5)
-Org membership is read from the signed JWT access token, not re-queried on each request.
-A membership revoked after token issuance continues to be accepted until the token
-expires (the run↔org ownership gate still enforces that the run itself belongs to the
-claimed org). Keep access-token TTL short to bound the staleness window.
+### Membership/permission staleness (SEC-5)
+Org membership AND the per-org permission grants (including `FLOW_READ`, required to open
+a stream — see SSE-ARCH-001) are read from the signed JWT access token, not re-queried on
+each request. A membership or permission revoked after token issuance continues to be
+honored until the token expires (the run↔org ownership gate still enforces that the run
+itself belongs to the claimed org). Keep access-token TTL short to bound the staleness
+window.
 
 ### Readiness vs liveness
 - `GET /health` — liveness probe. Always returns `200` if the process is up, regardless
