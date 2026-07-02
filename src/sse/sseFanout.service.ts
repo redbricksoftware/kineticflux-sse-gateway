@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import type { Response } from 'express';
 import type { Redis } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
 import { runEventsChannel } from '../constants.js';
-import { SUBSCRIBER_REDIS, COMMAND_REDIS } from '../redis/tokens.js';
+import { SUBSCRIBER_REDIS } from '../redis/tokens.js';
+import { OrgSlotAccountingService } from './orgSlotAccounting.service.js';
 
 /**
  * Pre-parsed per-message context passed from the dispatcher to every writer.
@@ -24,28 +26,6 @@ interface ParsedFrame {
 
 type Writer = (ch: string, pf: ParsedFrame) => void;
 
-/**
- * Result from extractIncrResult: the numeric slot value plus an error flag.
- * SSE-GW-8: The error flag surfaces when the Redis INCR slot is unreadable so
- * callers can log a WARN (cap is disabled for this connection; fail-open).
- */
-interface IncrResult {
-  value: number;
-  error: boolean;
-}
-
-/**
- * Extract the numeric result from the first slot of a multi().exec() result (incr).
- * Guards the per-command error slot: a non-null error (or a null exec result) is
- * treated as 0 so the connection is allowed rather than wrongly 429'd on a Redis hiccup.
- * Returns { value: 0, error: true } when the result is unreadable (SSE-GW-8).
- */
-function extractIncrResult(execResult: [error: Error | null, result: unknown][] | null): IncrResult {
-  const entry = execResult?.[0];
-  if (!entry || entry[0] !== null) return { value: 0, error: true };
-  return { value: Number(entry[1] ?? 0), error: false };
-}
-
 @Injectable()
 export class SseFanoutService implements OnModuleInit {
   private readonly perOrgLimit = Number(process.env.SSE_PER_ORG_LIMIT ?? 50);
@@ -54,7 +34,8 @@ export class SseFanoutService implements OnModuleInit {
   // client detect a dead stream; the idle timeout reclaims a per-org slot when
   // the run-finished event is missed (Redis pub/sub is fire-and-forget — a
   // gateway restart between publish and subscribe drops it), which otherwise
-  // leaks the slot until the 1h INCR-key expiry and can exhaust the org's cap.
+  // leaks the slot until the connection is pruned as stale and can exhaust the
+  // org's cap in the meantime (see OrgSlotAccountingService, SSE-PERF-001).
   private readonly heartbeatMs = Number(process.env.SSE_HEARTBEAT_MS ?? 15_000);
   private readonly idleTimeoutMs = Number(process.env.SSE_IDLE_TIMEOUT_MS ?? 10 * 60 * 1000);
 
@@ -63,7 +44,7 @@ export class SseFanoutService implements OnModuleInit {
 
   constructor(
     @Inject(SUBSCRIBER_REDIS) private readonly subscriber: Redis,
-    @Inject(COMMAND_REDIS) private readonly command: Redis,
+    private readonly slots: OrgSlotAccountingService,
     private readonly logger: KFLogger,
   ) {}
 
@@ -102,24 +83,13 @@ export class SseFanoutService implements OnModuleInit {
   }
 
   async subscribe(runId: string, orgId: string, res: Response): Promise<void> {
-    const slotKey = `sse:conn:${orgId}`;
-    // SSE-4: atomic incr + ttl in one round trip so a key can never end up without an expiry.
-    const execResult = await this.command
-      .multi()
-      .incr(slotKey)
-      .expire(slotKey, 60 * 60)
-      .exec();
-    const incrResult = extractIncrResult(execResult);
-    // SSE-GW-8: When the Redis INCR slot is unreadable (Redis hiccup during multi/exec),
-    // extractIncrResult returns { value: 0, error: true } and the connection is admitted
-    // (fail-open) rather than wrongly 429'd. Log a WARN so operators see the per-org
-    // cap is inactive under Redis stress.
-    if (incrResult.error) {
-      this.logger.warn('SSE per-org slot INCR returned error; rate-limit cap disabled for this connection', { orgId });
-    }
-    const current = incrResult.value;
-    if (current > this.perOrgLimit) {
-      await this.command.decr(slotKey);
+    // SSE-PERF-001: unique per-connection id, tracked (with a heartbeat-refreshed
+    // liveness score) in OrgSlotAccountingService instead of a persistent
+    // INCR/DECR counter, so a crashed/SIGKILLed gateway self-heals the org's
+    // slot count instead of leaking it forever.
+    const connId = randomUUID();
+    const { admitted } = await this.slots.admit(orgId, connId);
+    if (!admitted) {
       res.statusCode = 429;
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ error: 'too_many_streams', limit: this.perOrgLimit }));
@@ -136,6 +106,13 @@ export class SseFanoutService implements OnModuleInit {
     const channel = runEventsChannel(runId);
     let cleaned = false;
     let idleTimer: ReturnType<typeof setTimeout> | undefined; // SSE-6: declared up front
+    // SSE-PERF-002: true while res.write() has reported backpressure (its
+    // internal buffer is full) and we're waiting for 'drain'. While backed up
+    // we stop enqueuing more frames (the unbounded-growth failure mode) AND
+    // stop resetting the idle timer, so a stalled-but-chatty connection is
+    // still reachable by the reaper instead of being kept alive forever by
+    // events it can never actually flush to the client.
+    let backedUp = false;
     // Boxed so the cleanup closure can reference the interval handle before setInterval is called.
     const hb: { timer?: ReturnType<typeof setInterval> } = {};
 
@@ -150,11 +127,32 @@ export class SseFanoutService implements OnModuleInit {
 
     const resetIdleTimer = (): void => {
       if (cleaned) return;
+      if (backedUp) return; // SSE-PERF-002: don't let a congested socket defer the reaper
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         this.logger.warn('SSE connection idle-timed-out; reaping', { channel });
         void cleanup();
       }, this.idleTimeoutMs);
+    };
+
+    // SSE-PERF-002: write with backpressure awareness. Checks the boolean
+    // return of res.write(); when the socket's internal buffer is full we
+    // stop enqueuing further frames (queuing more into a buffer the client
+    // isn't draining is exactly the unbounded-memory-growth failure mode)
+    // until 'drain' confirms the client caught up. Frames dropped while
+    // backed up are not queued or replayed — the web client already
+    // reconciles state via a run-status refetch on stream close/error (see
+    // the writer's Last-Event-ID/resume comment below), so dropping here
+    // does not introduce a new correctness gap, only the existing one.
+    const attemptWrite = (chunk: string): void => {
+      if (res.writableEnded || backedUp) return;
+      const ok = res.write(chunk);
+      if (!ok) {
+        backedUp = true;
+        res.once('drain', () => {
+          backedUp = false;
+        });
+      }
     };
 
     const writer: Writer = (ch, pf) => {
@@ -168,7 +166,7 @@ export class SseFanoutService implements OnModuleInit {
       // query via queryClient.invalidateQueries, so the UI self-corrects within one
       // polling cycle. Implementing true resume (Redis Streams + XADD/XREAD with id:
       // frames) is tracked as a follow-up (see SSE-GW-2).
-      if (!res.writableEnded) res.write(pf.frame); // SSE-5
+      attemptWrite(pf.frame); // SSE-5 / SSE-PERF-002
       if (pf.isFinished) void cleanup();
     };
 
@@ -187,7 +185,7 @@ export class SseFanoutService implements OnModuleInit {
           this.channels.delete(channel);
           await this.subscriber.unsubscribe(channel);
         }
-        await this.command.decr(slotKey);
+        await this.slots.release(orgId, connId);
       } catch (err) {
         this.logger.error('SSE cleanup failed', { channel, err });
       }
@@ -203,11 +201,22 @@ export class SseFanoutService implements OnModuleInit {
       try {
         await this.subscriber.subscribe(channel);
       } catch (err) {
-        // Roll back so a failed subscribe doesn't leak the slot or leave a phantom channel.
+        // SSE-BUG-001 / SSE-SEC-003: guard the two ways this rollback could
+        // double-release the slot: (a) the client may have already
+        // disconnected while this subscribe was pending, in which case
+        // cleanup() (the close/error handlers registered above, before this
+        // await) already ran and already released it — skip this rollback
+        // entirely; (b) otherwise, set `cleaned = true` BEFORE releasing so
+        // the res.end() below — which fires the Response's 'close' event on a
+        // real (non-mocked) ServerResponse — sees `cleaned === true` in the
+        // close handler and no-ops instead of running the rollback logic a
+        // second time.
+        if (cleaned) return;
+        cleaned = true;
         this.logger.error('SSE subscribe failed', { channel, err });
         set.delete(writer);
         if (set.size === 0) this.channels.delete(channel);
-        await this.command.decr(slotKey).catch(() => undefined);
+        await this.slots.release(orgId, connId).catch(() => undefined);
         if (!res.writableEnded) res.end();
         return;
       }
@@ -226,9 +235,13 @@ export class SseFanoutService implements OnModuleInit {
     if (cleaned) return;
 
     // Heartbeat keeps the connection observable; a comment frame (`:` prefix) is
-    // ignored by EventSource but proves liveness to the client and proxies.
+    // ignored by EventSource but proves liveness to the client and proxies. The
+    // SAME tick also refreshes this connection's liveness score in
+    // OrgSlotAccountingService (SSE-PERF-001) — a live connection never goes
+    // stale; only a crashed/partitioned one stops refreshing and ages out.
     hb.timer = setInterval(() => {
-      if (!res.writableEnded) res.write(': heartbeat\n\n');
+      attemptWrite(': heartbeat\n\n');
+      void this.slots.touch(orgId, connId);
     }, this.heartbeatMs);
     resetIdleTimer();
   }

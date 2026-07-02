@@ -6,6 +6,7 @@ import type { Redis } from 'ioredis';
 import { HealthController } from './health/health.controller.js';
 import { TokenValidatorService } from './auth/tokenValidator.service.js';
 import { SseFanoutService } from './sse/sseFanout.service.js';
+import { OrgSlotAccountingService } from './sse/orgSlotAccounting.service.js';
 import { SUBSCRIBER_REDIS, COMMAND_REDIS } from './redis/tokens.js';
 import { RunOwnershipService } from './sse/runOwnership.service.js';
 import { SseFanoutController } from './sse/sseFanout.controller.js';
@@ -39,6 +40,7 @@ import { SERVICE_NAME } from './constants.js';
   providers: [
     TokenValidatorService,
     SseFanoutService,
+    OrgSlotAccountingService,
     RunOwnershipService,
     ...redisProviders,
     // Registered solely for its onModuleDestroy hook (quits Redis on shutdown) — nothing injects it.
