@@ -96,6 +96,20 @@ export class SseFanoutService implements OnModuleInit {
       return;
     }
 
+    // SSE-BUG-003: the admit() above is the FIRST await, and the close/error
+    // handlers are only registered below. A client that disconnects during that
+    // round-trip fires the Response's 'close' event with no listener attached —
+    // and Node does not replay it — so the disconnect would otherwise be missed,
+    // leaking the slot just reserved and writing headers/frames to a dead socket.
+    // Re-check res.destroyed here (mirroring the `if (cleaned) return` guard used
+    // for the later subscribe await): release the reserved slot and bail. From
+    // here to the res.on('close') registration below everything is synchronous,
+    // so no further disconnect can slip past unobserved.
+    if (res.destroyed) {
+      await this.slots.release(orgId, connId).catch(() => undefined);
+      return;
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -179,15 +193,23 @@ export class SseFanoutService implements OnModuleInit {
       set?.delete(writer);
       // Never reject: cleanup is fired via `void cleanup()` (close/finish/idle/error),
       // so a Redis hiccup must not surface as an unhandled rejection that crashes the process.
-      try {
-        if (set && set.size === 0) {
-          // SSE-1: only UNSUBSCRIBE when the last writer leaves
-          this.channels.delete(channel);
+      // SSE-PERF-006: the UNSUBSCRIBE and the per-org slot release are INDEPENDENT
+      // resources and must not share a try — if unsubscribe rejects (subscriber
+      // connection closing/reconnecting), the release must still run, or the org's
+      // slot is leaked. Each gets its own try/catch.
+      if (set && set.size === 0) {
+        // SSE-1: only UNSUBSCRIBE when the last writer leaves
+        this.channels.delete(channel);
+        try {
           await this.subscriber.unsubscribe(channel);
+        } catch (err) {
+          this.logger.error('SSE unsubscribe failed', { channel, err });
         }
+      }
+      try {
         await this.slots.release(orgId, connId);
       } catch (err) {
-        this.logger.error('SSE cleanup failed', { channel, err });
+        this.logger.error('SSE slot release failed', { channel, err });
       }
       if (!res.writableEnded) res.end();
     };

@@ -222,6 +222,35 @@ describe('OrgSlotAccountingService (SSE-PERF-001: crash-recoverable per-org slot
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('admission'), expect.objectContaining({ orgId: 'org-a' }));
   });
 
+  it('a release following a fail-open admission is a safe no-op and never drives the count negative (SSE-TEST-006)', async () => {
+    // Realistic ZSET mock, but corrupt ONLY the ZCARD read into an error so
+    // admit() fails open (count:-1) while the ZADD still added the member — the
+    // shape real Redis produces on a partial pipeline read error. The subsequent
+    // cleanup release() (an idempotent ZREM) must remove the member and can never
+    // push the counter below zero, so a fail-open admit cannot imbalance the cap.
+    const command = makeCommandRedis();
+    const defaultMulti = command.multi.getMockImplementation() as () => MockPipeline;
+    command.multi.mockImplementationOnce(() => {
+      const p = defaultMulti();
+      const origExec = p.exec;
+      p.exec = async (): Promise<[Error | null, unknown][]> => {
+        const res = await origExec();
+        res[2] = [new Error('ZCARD read error'), null]; // ZCARD slot unreadable
+        return res;
+      };
+      return p;
+    });
+    const { service } = await buildService({ command });
+
+    const admit = await service.admit('org-x', 'conn-fo');
+    expect(admit).toEqual({ admitted: true, count: -1 });
+
+    await expect(service.release('org-x', 'conn-fo')).resolves.toBeUndefined();
+    const zset = command._zsets.get('sse:live:org-x');
+    expect(zset?.has('conn-fo')).toBe(false);
+    expect(zset?.size ?? 0).toBeGreaterThanOrEqual(0); // ZSET cardinality is never negative
+  });
+
   it('fails open (admits) when the admission pipeline rejects outright', async () => {
     const command = makeCommandRedis();
     command.multi.mockImplementationOnce(() => {

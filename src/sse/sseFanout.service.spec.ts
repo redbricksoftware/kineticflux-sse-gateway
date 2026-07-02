@@ -11,6 +11,8 @@ import { runEventsChannel, RUN_EVENTS_CHANNEL_PREFIX } from '../constants.js';
 interface MockRes {
   statusCode: number;
   writableEnded: boolean;
+  /** Mirrors ServerResponse.destroyed — true once the underlying socket is gone. */
+  destroyed: boolean;
   setHeader: jest.Mock;
   flushHeaders: jest.Mock;
   write: jest.Mock;
@@ -35,6 +37,7 @@ function makeRes(): MockRes {
   const obj: MockRes = {
     statusCode: 200,
     writableEnded: false,
+    destroyed: false,
     setHeader: jest.fn(),
     flushHeaders: jest.fn(),
     write: jest.fn((chunk: string) => {
@@ -562,6 +565,118 @@ describe('SseFanoutService', () => {
       const connId = connIdFromCall(slots);
       expect(slots.release).toHaveBeenCalledTimes(1);
       expect(slots.release).toHaveBeenCalledWith('org-abc', connId);
+    });
+  });
+
+  // ── SSE-BUG-003: disconnect during the admit() await is observed ─────────────
+  describe('disconnect during the slot-admission await (SSE-BUG-003)', () => {
+    it('releases the admitted slot and does NOT subscribe/flush headers when the client disconnected during admit()', async () => {
+      // admit() pends; we mark the response destroyed (client gone) before it resolves,
+      // reproducing a disconnect during the first await — a window BEFORE the
+      // close/error handlers are registered, so the 'close' event is never observed.
+      let resolveAdmit!: (r: AdmitResult) => void;
+      const pendingSlots = makeSlots({
+        admit: jest.fn<Promise<AdmitResult>, [orgId: string, connId: string]>(
+          () =>
+            new Promise<AdmitResult>((resolve) => {
+              resolveAdmit = resolve;
+            }),
+        ),
+      });
+      const { service: svc, subscriber: sub } = await buildService({ slots: pendingSlots });
+
+      const res = makeRes();
+      const p = svc.subscribe('run-disc', 'org-abc', asResponse(res));
+      await Promise.resolve(); // reach the pending admit() await
+
+      // Client disconnects while admit() is still in flight.
+      res.destroyed = true;
+      res.emit('close'); // no handler registered yet — must be re-detected via res.destroyed
+
+      resolveAdmit({ admitted: true, count: 1 });
+      await p;
+      await flush();
+
+      const connId = connIdFromCall(pendingSlots);
+      // The reserved slot is released (not leaked) and we bailed before committing the stream.
+      expect(pendingSlots.release).toHaveBeenCalledWith('org-abc', connId);
+      expect(sub.subscribe).not.toHaveBeenCalled();
+      expect(res.flushHeaders).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── SSE-PERF-006: release is independent of the UNSUBSCRIBE result ───────────
+  it('releases the slot even when UNSUBSCRIBE rejects during cleanup (SSE-PERF-006)', async () => {
+    const res = makeRes();
+    await service.subscribe('run-unsuberr', 'org-abc', asResponse(res));
+    await flush();
+    const connId = connIdFromCall(slots);
+
+    // The last-writer UNSUBSCRIBE fails; the slot release must still run.
+    redis.unsubscribe.mockRejectedValueOnce(new Error('subscriber connection closing'));
+    res.emit('close');
+    await flush();
+
+    expect(redis.unsubscribe).toHaveBeenCalledWith('kf:run:run-unsuberr');
+    expect(slots.release).toHaveBeenCalledWith('org-abc', connId);
+  });
+
+  // ── SSE-TEST-006: fail-open admit followed by release is safe (no negative drift) ──
+  it('releases exactly once after a fail-open admission (count:-1), never a phantom decrement (SSE-TEST-006)', async () => {
+    const failOpenSlots = makeSlots({ admit: jest.fn().mockResolvedValue({ admitted: true, count: -1 }) });
+    const { service: svc, slots: s2 } = await buildService({ slots: failOpenSlots });
+    const res = makeRes();
+    await svc.subscribe('run-fo', 'org-fo', asResponse(res));
+    await flush();
+    const connId = connIdFromCall(s2);
+
+    res.emit('close');
+    await flush();
+
+    // release runs once with the admitted connId; OrgSlotAccountingService.release is an
+    // idempotent ZREM, so a release after a fail-open (member-never-added) admit cannot
+    // drive the counter negative — see orgSlotAccounting.service.spec.ts.
+    expect(s2.release).toHaveBeenCalledTimes(1);
+    expect(s2.release).toHaveBeenCalledWith('org-fo', connId);
+  });
+
+  // ── SSE-TEST-007: the per-writer payload-runId guard ─────────────────────────
+  describe('per-writer payload-runId guard (SSE-TEST-007)', () => {
+    it('drops a frame published on the correct channel whose payload runId does not match', async () => {
+      const res = makeRes();
+      void service.subscribe('run-guard', 'org-abc', asResponse(res));
+      await flush();
+
+      // Correct channel, but the payload carries a DIFFERENT runId.
+      redis.emit('message', runEventsChannel('run-guard'), JSON.stringify({ type: 'vertex-started', runId: 'run-OTHER', v: 'leak' }));
+      await flush();
+
+      expect(res._written.some((f) => f.includes('vertex-started'))).toBe(false);
+      expect(res._written.some((f) => f.includes('leak'))).toBe(false);
+    });
+
+    it('drops a runId-less payload on the correct channel (documents the silent-drop contract)', async () => {
+      const res = makeRes();
+      void service.subscribe('run-guard2', 'org-abc', asResponse(res));
+      await flush();
+
+      // Correct channel, but no runId field at all → dispatcher maps to '' → guard drops it.
+      redis.emit('message', runEventsChannel('run-guard2'), JSON.stringify({ type: 'vertex-started', v: 'noRunId' }));
+      await flush();
+
+      expect(res._written.some((f) => f.includes('vertex-started'))).toBe(false);
+      expect(res._written.some((f) => f.includes('noRunId'))).toBe(false);
+    });
+
+    it('delivers a frame whose payload runId matches the subscribed runId (guard passes)', async () => {
+      const res = makeRes();
+      void service.subscribe('run-guard3', 'org-abc', asResponse(res));
+      await flush();
+
+      redis.emit('message', runEventsChannel('run-guard3'), JSON.stringify({ type: 'vertex-started', runId: 'run-guard3' }));
+      await flush();
+
+      expect(res._written.some((f) => f.includes('vertex-started'))).toBe(true);
     });
   });
 });
