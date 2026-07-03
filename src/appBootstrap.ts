@@ -1,0 +1,61 @@
+import helmet from 'helmet';
+import type { INestApplication, NestApplicationOptions } from '@nestjs/common';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv } from './bootValidation.js';
+
+/**
+ * Boot-time env validation, extracted from main.ts so the ordered validator
+ * sequence has a regression net (SSE-TEST-002) — inlined in bootstrap() it had
+ * zero coverage, so deleting a validate* call would ship green. Throws on the
+ * first invalid/missing required var.
+ */
+export function validateBootEnv(env: NodeJS.ProcessEnv = process.env): void {
+  const nodeEnv = env.NODE_ENV;
+  validateSvcInternalUrl(env.SVC_INTERNAL_URL, nodeEnv);
+  validateSvcInternalToken(env.SVC_INTERNAL_TOKEN, nodeEnv);
+  validateJwtAccessSecret(env.JWT_ACCESS_SECRET, nodeEnv);
+
+  // SSE-GW-11/SSE-GW-7: numeric tuning envs — a typo'd value fails boot rather
+  // than silently becoming a NaN-interval busy-loop or zero-cap at runtime.
+  validateNumericEnv('SSE_PER_ORG_LIMIT', env.SSE_PER_ORG_LIMIT, 50);
+  validateNumericEnv('SSE_HEARTBEAT_MS', env.SSE_HEARTBEAT_MS, 15_000);
+  validateNumericEnv('SSE_IDLE_TIMEOUT_MS', env.SSE_IDLE_TIMEOUT_MS, 600_000);
+  validateNumericEnv('SVC_INTERNAL_TIMEOUT_MS', env.SVC_INTERNAL_TIMEOUT_MS, 5000);
+  validateNumericEnv('SVC_RUN_OWNER_CACHE_TTL_MS', env.SVC_RUN_OWNER_CACHE_TTL_MS, 5 * 60 * 1000);
+  validateNumericEnv('SVC_RUN_OWNER_NEG_CACHE_TTL_MS', env.SVC_RUN_OWNER_NEG_CACHE_TTL_MS, 5000);
+  validateNumericEnv('SVC_RUN_OWNER_MAX_MISSES', env.SVC_RUN_OWNER_MAX_MISSES, 20);
+  validateNumericEnv('SVC_RUN_OWNER_MISS_WINDOW_MS', env.SVC_RUN_OWNER_MISS_WINDOW_MS, 60_000);
+}
+
+/**
+ * Options passed to NestFactory.create.
+ *
+ * SSE-PERF-003: `forceCloseConnections: true` so a SIGTERM (app.close() via
+ * enableShutdownHooks) does NOT hang on the never-ending SSE responses.
+ * server.close() waits for all in-flight responses to finish, and SSE streams
+ * never finish — without this flag even one open stream stalls shutdown until
+ * SIGKILL, skipping per-connection cleanup and leaking per-org slots.
+ */
+export function nestFactoryOptions(): NestApplicationOptions {
+  return { bufferLogs: true, forceCloseConnections: true };
+}
+
+/**
+ * Applies the post-create security middleware — helmet + the strict CORS
+ * allowlist (one of the two documented CSRF/origin layers). Extracted + exported
+ * so the dev-vs-prod origin decision is testable (SSE-TEST-002); a flipped
+ * ternary or a removed helmet() had no regression net inlined in bootstrap().
+ */
+export function configureApp(app: INestApplication, env: NodeJS.ProcessEnv = process.env): void {
+  // SSE-GW-12: helmet defaults (strips X-Powered-By, adds X-Content-Type-Options,
+  // etc.). This service returns only JSON/text/event-stream, so the default CSP is
+  // a no-op for its content types; HSTS is managed at the TLS-terminating edge.
+  app.use(helmet());
+
+  const isDev = env.NODE_ENV === 'development';
+  // Throws in non-dev when CORS_ALLOWED_ORIGINS is unset (fail boot before listen).
+  const origins = requireCorsOrigins(env.CORS_ALLOWED_ORIGINS, env.NODE_ENV);
+  // Strict allowlist in non-dev; no '*' reflection. The gateway authenticates
+  // exclusively via the Authorization header and sets no cookies, so credentials
+  // are intentionally NOT enabled (sse-gateway-01-F4).
+  app.enableCors({ origin: isDev ? true : origins });
+}

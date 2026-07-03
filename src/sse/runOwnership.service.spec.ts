@@ -1,5 +1,6 @@
 import { createHash, createHmac } from 'node:crypto';
 import type { KFLogger } from '@kineticflux/logger';
+import { internalHmacCanonicalStringV2 } from '@kineticflux/shared-dto/network';
 import { RunOwnershipService } from './runOwnership.service.js';
 
 /** Jest-mocked subset of KFLogger the service touches (warn/error). */
@@ -419,5 +420,27 @@ describe('RunOwnershipService', () => {
     const expected = createHmac('sha256', TOKEN).update(`GET\n${path}\n${ts}\n${nonce}\n${bodyHash}`).digest('hex');
     expect(headers['X-Internal-Signature']).toBe(expected);
     expect(headers.Authorization).toBe(`Bearer ${TOKEN}`);
+  });
+
+  // SSE-TEST-008: bind the contract to the SHARED helper svc's verifier and the
+  // runner signer also use — internalHmacCanonicalStringV2 — rather than a
+  // hand-mirrored inline string. If the shared canonical format changes, this
+  // test moves in lockstep with svc automatically (no manual oracle to update).
+  it('SSE-TEST-008: signs the exact canonical string produced by the shared internalHmacCanonicalStringV2 helper', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    await service.getRunOrg(RUN);
+    const headers = fetchMock.mock.calls[0][1].headers;
+
+    const ts = headers['X-Internal-Timestamp'];
+    const nonce = headers['X-Internal-Nonce'];
+    const path = `/internal/runs/${RUN}/owner`;
+    const bodyHash = createHash('sha256').update('').digest('hex');
+
+    // Reconstruct the signature using the SHARED helper (the same one svc's
+    // verifier feeds its HMAC). A byte-for-byte match proves the gateway signs
+    // precisely what svc will re-derive and verify.
+    const canonical = internalHmacCanonicalStringV2('GET', path, ts, nonce, bodyHash);
+    const expected = createHmac('sha256', TOKEN).update(canonical).digest('hex');
+    expect(headers['X-Internal-Signature']).toBe(expected);
   });
 });

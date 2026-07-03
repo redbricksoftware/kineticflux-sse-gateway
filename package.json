@@ -1,6 +1,6 @@
 {
   "name": "@kineticflux/sse-gateway",
-  "version": "0.1.43",
+  "version": "0.1.44",
   "private": true,
   "type": "module",
   "engines": {
@@ -37,9 +37,14 @@
     "@types/express": "^5.0.6",
     "@types/jest": "^30.0.0",
     "@types/node": "^25.9.1",
+    "@types/supertest": "^6.0.3",
     "eslint": "^10.4.1",
     "jest": "^30.4.2",
+    "supertest": "^7.1.4",
     "ts-jest": "^29.4.11",
     "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "multer": "^2.2.0"
   }
 }
