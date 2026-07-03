@@ -2,6 +2,7 @@ import { JwtService } from '@nestjs/jwt';
 import { UnauthorizedException } from '@nestjs/common';
 import { PermissionENUM } from '@kineticflux/shared-dto/enums/permission.enum';
 import { TokenValidatorService } from './tokenValidator.service.js';
+import { buildJwtModuleOptions } from './jwtOptions.js';
 
 const SECRET = 'test-secret';
 
@@ -66,5 +67,26 @@ describe('TokenValidatorService (local JWT verify, MEDIUM-3)', () => {
   it('rejects a non-Bearer Authorization header before verifying (HIGH-3)', async () => {
     await expect(service.validate('Basic abc')).rejects.toBeInstanceOf(UnauthorizedException);
     await expect(service.validate('Bearer bad\r\ninjected')).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+});
+
+// SSE-TEST-001: exercise the verifier with the REAL production JwtModule options
+// (buildJwtModuleOptions), not a hand-built JwtService — so the HS256 algorithm
+// pin (SEC-4) is actually tested. A token signed with a different algorithm but
+// the SAME secret must be rejected.
+describe('TokenValidatorService with the REAL JwtModule options (SSE-TEST-001, SEC-4 algorithm pin)', () => {
+  const REAL_SECRET = 'a'.repeat(48);
+  const realOptions = buildJwtModuleOptions('production', REAL_SECRET);
+  const realJwt = new JwtService(realOptions);
+  const service = new TokenValidatorService(realJwt);
+
+  it('accepts an HS256-signed token (the pinned algorithm)', async () => {
+    const token = await realJwt.signAsync({ sub: 'user-hs256' }, { secret: REAL_SECRET, algorithm: 'HS256' });
+    await expect(service.validate(`Bearer ${token}`)).resolves.toMatchObject({ userId: 'user-hs256' });
+  });
+
+  it('REJECTS a token signed with HS512 even though the secret matches (algorithm pin enforced)', async () => {
+    const token = await realJwt.signAsync({ sub: 'user-hs512' }, { secret: REAL_SECRET, algorithm: 'HS512' });
+    await expect(service.validate(`Bearer ${token}`)).rejects.toBeInstanceOf(UnauthorizedException);
   });
 });

@@ -53,13 +53,29 @@ The gateway authenticates run-ownership calls to svc using HMAC-SHA256 over a
 clock skew. If the gateway host's clock drifts beyond that window, every ownership check
 returns 401 and every SSE subscription 403s. Keep all hosts NTP-synced.
 
-### Membership/permission staleness (SEC-5)
-Org membership AND the per-org permission grants (including `FLOW_READ`, required to open
-a stream — see SSE-ARCH-001) are read from the signed JWT access token, not re-queried on
-each request. A membership or permission revoked after token issuance continues to be
-honored until the token expires (the run↔org ownership gate still enforces that the run
-itself belongs to the claimed org). Keep access-token TTL short to bound the staleness
-window.
+### Token verification scope + revocation staleness (SEC-5 / SSE-SEC-001 / SSE-ARCH-002)
+The gateway verifies **only the JWT signature and expiry**. It does NOT replicate the two
+extra checks svc's `AccessTokenStrategy.validate` performs, so the two verifiers of the
+same access token diverge on revocation semantics:
+
+- **Membership/permission staleness.** Org membership AND the per-org permission grants
+  (including `FLOW_READ`, required to open a stream — see SSE-ARCH-001) are read from the
+  signed token, not re-queried per request. A membership or permission revoked after
+  issuance is honored until the token expires.
+- **Hard revocation (`tokenVersion`) and user deactivation are NOT honored.** svc bumps a
+  per-user `tokenVersion` on password change / logout-all / suspected token theft and
+  rejects any token whose `tokenVersion` claim no longer matches; it also rejects a
+  DEACTIVATED user (`findActiveById`). The gateway does neither, so a token svc actively
+  rejects can still open **new** SSE streams here until the access token expires (svc
+  default TTL 15 min, `JWT_ACCESS_EXPIRES_IN`).
+
+The run↔org ownership gate still enforces that the run belongs to the claimed org. Keep
+the access-token TTL short to bound the window.
+
+**Enforcement of the `tokenVersion`/active-user checks is deferred** — it requires a new
+svc `/internal` endpoint (e.g. `GET /internal/users/:id/token-version`, cacheable like the
+run-ownership lookup), a cross-repo change. If the access-token TTL is ever raised beyond
+~15 min, that endpoint plus a mid-stream re-check become required.
 
 ### Readiness vs liveness
 - `GET /health` — liveness probe. Always returns `200` if the process is up, regardless
