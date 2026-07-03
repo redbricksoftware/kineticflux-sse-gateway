@@ -1,8 +1,7 @@
 import { Controller, ForbiddenException, Get, Param, ParseUUIDPipe, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { PermissionENUM } from '@kineticflux/shared-dto/enums/permission.enum';
-import { SseAuthGuard } from '../auth/auth.guard.js';
-import type { ValidatedUser } from '../auth/tokenValidator.service.js';
+import { SseAuthGuard, type AuthenticatedRequest } from '../auth/auth.guard.js';
 import { evaluateUserPermissions } from '../auth/permissionEvaluator.js';
 import { RunOwnershipService } from './runOwnership.service.js';
 import { SseFanoutService } from './sseFanout.service.js';
@@ -17,7 +16,7 @@ export class SseFanoutController {
 
   @Get()
   async stream(@Param('orgId', new ParseUUIDPipe()) orgId: string, @Param('flowRunId', new ParseUUIDPipe()) flowRunId: string, @Req() req: Request, @Res() res: Response): Promise<void> {
-    const user = (req as Request & { user?: ValidatedUser }).user;
+    const user = (req as AuthenticatedRequest).user;
     // 1. RBAC (SSE-ARCH-001): caller must hold FLOW_READ for the URL org — the
     // same permission svc's RunEventsController requires on the identical
     // route (@RequirePermissions(PermissionENUM.FLOW_READ), see
@@ -38,7 +37,12 @@ export class SseFanoutController {
     // supplying org-B's run UUID. Resolve the run's owner authoritatively (svc
     // DB via the internal channel) and reject on mismatch / unknown run. This
     // runs BEFORE subscribe so no SSE headers are committed on rejection.
-    const requestId = req.headers?.['x-request-id'] as string | undefined;
+    // SSE-QUAL-017/SSE-SEC-014: narrow instead of casting away Express's
+    // string | string[] | undefined header type — a client sending x-request-id
+    // twice would otherwise forward a string[] into the internal X-Request-Id
+    // header. Only a plain string is threaded through for log correlation.
+    const rawRequestId = req.headers?.['x-request-id'];
+    const requestId = typeof rawRequestId === 'string' ? rawRequestId : undefined;
     const runOrg = await this.runOwnership.getRunOrg(flowRunId, requestId, orgId);
     if (runOrg === null || runOrg !== orgId) throw new ForbiddenException();
 

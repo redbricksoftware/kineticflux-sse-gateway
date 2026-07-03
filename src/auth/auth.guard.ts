@@ -2,8 +2,10 @@ import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from
 import type { Request } from 'express';
 import { TokenValidatorService, type ValidatedUser } from './tokenValidator.service.js';
 
-/** The Express request after this guard runs: it attaches the validated user. */
-type AuthenticatedRequest = Request & { user?: ValidatedUser };
+/** The Express request after this guard runs: it attaches the validated user.
+ * Exported so consumers (SseFanoutController) share this one producer/consumer
+ * contract instead of re-deriving the intersection inline (SSE-ARCH-012). */
+export type AuthenticatedRequest = Request & { user?: ValidatedUser };
 
 @Injectable()
 export class SseAuthGuard implements CanActivate {
