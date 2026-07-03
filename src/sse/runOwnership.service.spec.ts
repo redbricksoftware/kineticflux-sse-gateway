@@ -396,10 +396,13 @@ describe('RunOwnershipService', () => {
 
   // ── SEC-3: HMAC wire-format contract test ─────────────────────────────────
   //
-  // This oracle MIRRORS `svc/src/artifacts/guards/hmac-verifier.ts`.
-  // If svc's canonical string or skew window changes, update both here and in
-  // the service. The shared-helper extraction that removes this duplication is
-  // tracked as Wave 2 / SEC-3.
+  // The shared-helper extraction already SHIPPED: the service builds its signature
+  // via `internalHmacCanonicalStringV2` from @kineticflux/shared-dto/network (the
+  // SEC-3 single source of truth svc's verifier also uses). This oracle
+  // deliberately re-derives the canonical string INDEPENDENTLY (mirroring
+  // `svc/src/artifacts/guards/hmac-verifier.ts`) so this contract test would catch
+  // a regression in the shared helper — the independence is the point, not pending
+  // duplication to remove.
 
   it('SEC-3: produces headers that satisfy svc verifyInternalHmac semantics (SEC-3 contract)', async () => {
     fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });

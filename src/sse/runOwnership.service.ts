@@ -13,10 +13,13 @@ import { parseNumericEnv } from '../bootValidation.js';
  * (`GET /internal/runs/:id/owner`) over the existing SVC_INTERNAL_TOKEN channel.
  *
  * Auth matches every other svc `/internal/*` consumer: a Bearer SVC_INTERNAL_TOKEN
- * plus the v1 HMAC headers (`method\npath\ntimestamp`, HMAC-SHA256 keyed by the
- * token). The canonical string MUST stay byte-for-byte in sync with the runner's
- * signer (`runner/src/worker/hmacSigner.ts`) and svc's verifier
- * (`svc/src/artifacts/guards/hmac-verifier.ts`).
+ * plus the v2 HMAC headers (canonical string
+ * `method\npath\ntimestamp\nnonce\nsha256hex(body)`, HMAC-SHA256 keyed by the
+ * token) built via shared-dto's `internalHmacCanonicalStringV2` — the single
+ * source of truth svc's verifier (`svc/src/artifacts/guards/hmac-verifier.ts`)
+ * and the runner signer also consume, so the canonical string cannot drift by
+ * hand. See `buildHmacHeaders` below. (RE-1 cutover 2026-06-04 — svc verifies
+ * v2 only.)
  *
  * Fails CLOSED: any misconfiguration, network error, non-2xx, or unparseable
  * body resolves to `null` (treated as "not owned" by the controller → 403).
@@ -60,9 +63,13 @@ export class RunOwnershipService {
   // distinct non-owned run UUIDs drives one svc internal call per distinct miss
   // (the 5s negative TTL means each distinct UUID triggers a fresh fetch within
   // its window). The limiter caps how many cache-miss fetches a single org can
-  // drive within a rolling window. This is in-process only — multi-replica
-  // deployments do not aggregate across instances; the per-instance advisory cap
-  // is acceptable given the SSE per-org connection limit is also per-instance.
+  // drive within a fixed window (anchored at the first miss). This counter is
+  // in-process only — multi-replica deployments do not aggregate across
+  // instances, so the effective cap is N×maxMissesPerWindow for N replicas.
+  // Unlike this limiter, the per-org SSE *connection* cap is Redis-backed
+  // (OrgSlotAccountingService ZSET) and therefore cluster-global; the
+  // per-instance miss limiter is an accepted advisory approximation (moving it
+  // to a Redis INCR+EXPIRE would unify the two scopes).
   private readonly maxMissesPerWindow = parseNumericEnv('SVC_RUN_OWNER_MAX_MISSES', 20);
   private readonly missWindowMs = parseNumericEnv('SVC_RUN_OWNER_MISS_WINDOW_MS', 60_000);
   /** orgId → { count, windowStart }. Pruned lazily on each access for the same org. */
@@ -234,8 +241,11 @@ export class RunOwnershipService {
       this.storeCache(flowRunId, org, Date.now() + (org !== null ? this.cacheTtlMs : this.negCacheTtlMs));
       return org;
     } catch (err) {
-      // Never log the token or full URL (which would also be safe here, but keep
-      // the surface minimal). KFLogger redacts credential-shaped keys regardless.
+      // Keep the logged surface minimal: never attach the token or full URL to
+      // the error. NOTE: `err` is an Error instance, which KFLogger's key-based
+      // redactor does NOT scrub (it only redacts credential-shaped keys on plain
+      // objects) — so nothing credential-bearing may be attached to a logged
+      // error here.
       this.logger.warn('Run-ownership check failed (fetch/parse error)', { err });
       return null;
     } finally {
