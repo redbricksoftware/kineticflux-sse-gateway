@@ -21,6 +21,9 @@ describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('allows an https internal/cluster host (incl. private IP) in production', () => {
     expect(() => validateSvcInternalUrl('https://svc.svc.cluster.local:3000', 'production')).not.toThrow();
   });
+  it('rejects a path-bearing url in production (SSE-QUAL-004: origin only)', () => {
+    expect(() => validateSvcInternalUrl('https://svc.svc.cluster.local:3000/api', 'production')).toThrow(/origin only|path/i);
+  });
 });
 
 describe('validateJwtAccessSecret (SEC-1: aligns with svc JWT_ACCESS_SECRET)', () => {

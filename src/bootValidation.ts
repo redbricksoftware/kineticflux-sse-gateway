@@ -19,11 +19,22 @@ const MIN_JWT_SECRET_LENGTH = 32;
  * posture used for user-supplied URLs. We use only the helper's
  * scheme + parse + loopback guarantees (the sync variant does not resolve DNS,
  * so RFC-1918 hostnames pass). Local dev keeps `http://localhost`.
+ *
+ * SSE-QUAL-004: also enforce the path-less (origin-only) constraint at boot.
+ * RunOwnershipService.getRunOrg fails closed on any SVC_INTERNAL_URL whose
+ * pathname !== '/' (a path would be discarded when the ownership path is joined),
+ * so a path-bearing value would otherwise boot green and then 403 every single
+ * subscription. Fail loudly at boot like every other misconfig instead; the
+ * request-time check stays as defense-in-depth.
  */
 export function validateSvcInternalUrl(rawUrl: string | undefined, nodeEnv = process.env.NODE_ENV): void {
   if (nodeEnv === 'development') return; // local dev keeps http://localhost
   if (!rawUrl) throw new Error('SVC_INTERNAL_URL is required outside development');
   assertPublicUrlSync(rawUrl, 'SVC_INTERNAL_URL', { allowedSchemes: new Set(['https:']) });
+  // assertPublicUrlSync already parsed+validated the URL, so this cannot throw.
+  if (new URL(rawUrl).pathname !== '/') {
+    throw new Error('SVC_INTERNAL_URL must be an origin with no path component (origin only)');
+  }
 }
 
 /**
