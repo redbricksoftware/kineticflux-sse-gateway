@@ -1,6 +1,6 @@
 {
   "name": "@kineticflux/sse-gateway",
-  "version": "0.1.50",
+  "version": "0.1.51",
   "private": true,
   "type": "module",
   "engines": {
@@ -11,7 +11,7 @@
     "build": "nest build",
     "start": "node dist/main.js",
     "start:dev": "NODE_ENV=development nest start --watch",
-    "test": "NODE_OPTIONS=--experimental-vm-modules jest --passWithNoTests",
+    "test": "NODE_OPTIONS=--experimental-vm-modules jest",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "lint": "eslint \"{src,test-support}/**/*.ts\"",
     "lint:fix": "eslint \"{src,test-support}/**/*.ts\" --fix",

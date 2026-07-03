@@ -3,11 +3,17 @@ import { NestFactory } from '@nestjs/core';
 import { KFLogger } from '@kineticflux/logger';
 import { AppModule } from './app.module.js';
 import { validateBootEnv, nestFactoryOptions, configureApp } from './appBootstrap.js';
+import { validateNumericEnv } from './bootValidation.js';
 import { SERVICE_NAME } from './constants.js';
 
 async function bootstrap(): Promise<void> {
   // Ordered, unit-tested boot-env validation (SSE-TEST-002).
   validateBootEnv();
+
+  // SSE-QUAL-008/SSE-BUG-010: validate the listen port through the same helper as
+  // every other numeric env so a typo (e.g. SSE_GATEWAY_PORT=33o3) fails boot
+  // rather than silently falling back to :3003.
+  const port = validateNumericEnv('SSE_GATEWAY_PORT', process.env.SSE_GATEWAY_PORT, 3003);
 
   // Separate bootstrap logger — needed before the DI graph is up; the module provides another for injection.
   const logger = new KFLogger({ service: SERVICE_NAME });
@@ -22,8 +28,14 @@ async function bootstrap(): Promise<void> {
 
   app.enableShutdownHooks();
 
-  const port = Number(process.env.SSE_GATEWAY_PORT) || 3003;
   await app.listen(port);
   logger.log(`sse-gateway listening on :${port}`);
 }
-void bootstrap();
+
+// SSE-BUG-011: surface a boot/misconfig failure as an explicit, structured fatal
+// exit rather than letting the rejected promise die via the unhandled-rejection
+// machinery (noisier, non-deterministic exit path).
+bootstrap().catch((err: unknown) => {
+  new KFLogger({ service: SERVICE_NAME }).error('sse-gateway failed to start', { err });
+  process.exit(1);
+});

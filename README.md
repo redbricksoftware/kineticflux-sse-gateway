@@ -16,7 +16,7 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `build` | `nest build` | Compile to `dist/` |
 | `start` | `node dist/main.js` | Production start |
 | `start:dev` | `NODE_ENV=development nest start --watch` | Watch-mode dev start with pretty logs |
-| `test` | `NODE_OPTIONS=--experimental-vm-modules jest --passWithNoTests` | Run unit tests |
+| `test` | `NODE_OPTIONS=--experimental-vm-modules jest` | Run unit tests |
 | `typecheck` | `tsc -p tsconfig.test.json --noEmit` | Full type-check (src + test-support) |
 | `lint` | `eslint "{src,test-support}/**/*.ts"` | Lint |
 | `lint:fix` | `eslint "{src,test-support}/**/*.ts" --fix` | Lint + auto-fix |
