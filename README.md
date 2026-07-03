@@ -27,7 +27,7 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 
 | Var | Required (prod) | Default | Purpose |
 |---|---|---|---|
-| `JWT_ACCESS_SECRET` | yes | `dev-access-secret` (dev only) | Verifies svc access tokens — MUST equal svc's `JWT_ACCESS_SECRET` or every stream 403s |
+| `JWT_ACCESS_SECRET` | yes | `dev-access-secret` (dev only) | Verifies svc access tokens — MUST equal svc's `JWT_ACCESS_SECRET` or every stream 401s (signature verification fails in `SseAuthGuard` before any org/ownership 403 gate) |
 | `SVC_INTERNAL_URL` | yes (https, non-loopback, origin only — no path) | — | svc base URL for the run-ownership check |
 | `SVC_INTERNAL_TOKEN` | yes | — | Bearer + HMAC key for `/internal/runs/:id/owner` |
 | `CORS_ALLOWED_ORIGINS` | yes | — | Comma-separated strict origin allowlist (no `*`) |
@@ -40,7 +40,7 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (not-found/error) ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_MAX_MISSES` | no | `20` | Per-org cap on ownership cache-misses per window before getRunOrg short-circuits to 403 (miss-rate limiter) |
-| `SVC_RUN_OWNER_MISS_WINDOW_MS` | no | `60000` | Sliding window (ms) for the per-org `SVC_RUN_OWNER_MAX_MISSES` counter |
+| `SVC_RUN_OWNER_MISS_WINDOW_MS` | no | `60000` | Fixed window (ms, anchored at first miss) for the per-org `SVC_RUN_OWNER_MAX_MISSES` counter |
 | `NODE_ENV` | — | — | `development` relaxes JWT/URL/CORS validation + enables dev secret default |
 
 See `.env.example` for local-dev placeholder values.
@@ -48,10 +48,14 @@ See `.env.example` for local-dev placeholder values.
 ## Operational notes
 
 ### Clock sync (SEC-2)
-The gateway authenticates run-ownership calls to svc using HMAC-SHA256 over a
-`method\npath\ntimestamp` canonical string. The svc verifier tolerates only −30s/+5s
-clock skew. If the gateway host's clock drifts beyond that window, every ownership check
-returns 401 and every SSE subscription 403s. Keep all hosts NTP-synced.
+The gateway authenticates run-ownership calls to svc using HMAC-SHA256 over the v2
+canonical string `method\npath\ntimestamp\nnonce\nsha256hex(body)` — built via
+shared-dto's `internalHmacCanonicalStringV2` and sent with `X-Internal-Nonce` +
+`X-Internal-Sig-Version: 2` headers (svc verifies v2 only since the 2026-06-04
+cutover; the nonce + body hash are the replay protections v1 lacked). The svc verifier
+tolerates only −30s/+5s clock skew. If the gateway host's clock drifts beyond that
+window, every ownership check returns 401 and every SSE subscription 403s. Keep all
+hosts NTP-synced.
 
 ### Token verification scope + revocation staleness (SEC-5 / SSE-SEC-001 / SSE-ARCH-002)
 The gateway verifies **only the JWT signature and expiry**. It does NOT replicate the two
@@ -82,6 +86,11 @@ run-ownership lookup), a cross-repo change. If the access-token TTL is ever rais
   of Redis availability.
 - `GET /ready` — readiness probe. PINGs Redis and returns `503` if unavailable. Point
   infra readiness probes at `/ready` so traffic is not routed before Redis is connected.
+
+**Both endpoints are unauthenticated by design** (standard k8s probe targets). `/ready`
+reflects Redis reachability (`200` vs `503`), so they MUST be blocked from external
+traffic at the infrastructure layer (LB/ingress source-IP allowlist or k8s
+NetworkPolicy) to prevent internet-visible Redis-state inference (SSE-GW-6).
 
 ### Git hooks (CFG-8)
 Run `npm run hooks:install` once after cloning. This installs the `.githooks/`
