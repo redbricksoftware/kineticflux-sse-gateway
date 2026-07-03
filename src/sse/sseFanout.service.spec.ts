@@ -212,6 +212,25 @@ describe('SseFanoutService', () => {
     expect(frame).not.toMatch(/event: run-finished\ndata: injected/);
   });
 
+  it('re-encodes a lone CR in the payload as a data-line boundary (SSE-SEC-008)', async () => {
+    const res = makeRes();
+    const runId = 'run-cr';
+    void service.subscribe(runId, 'org-abc', asResponse(res));
+    await flush();
+
+    // A non-conforming publisher emits a raw CR as JSON inter-token whitespace:
+    // it still JSON.parses, but the lone CR must not survive into the SSE data
+    // line (EventSource treats a bare CR as a line terminator → field injection).
+    const rawWithCr = `{"type":"vertex-started",\r"runId":"${runId}"}`;
+    redis.emit('message', runEventsChannel(runId), rawWithCr);
+    await flush();
+
+    const frame = res._written.join('');
+    expect(frame).toContain('event: vertex-started');
+    // The bare CR was re-encoded to a `\ndata: ` boundary — none survives.
+    expect(frame).not.toContain('\r');
+  });
+
   // ── SSE-GW-9: undefined/non-string type fallback ─────────────────────────────
   it('SSE-GW-9: missing/non-string type produces event: message (not event: undefined/null/123)', async () => {
     const res = makeRes();

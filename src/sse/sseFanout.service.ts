@@ -72,7 +72,13 @@ export class SseFanoutService implements OnModuleInit {
       // JSON.stringify which produces single-line output, so the multi-line
       // re-encoding in safeData is defensive-only and effectively dead in practice.
       const safeType = rawType.replace(/[\r\n]/g, '');
-      const safeData = message.replace(/\r?\n/g, '\ndata: ');
+      // SSE-SEC-008/SSE-BUG-014: normalise ALL three SSE line terminators (LF,
+      // CRLF, and a LONE CR). EventSource treats a bare CR as a line terminator,
+      // so a raw CR left in the payload could terminate the data line early and
+      // inject synthetic SSE fields/events. Matches the CR/LF strip on safeType
+      // above. Defense-in-depth: svc publishes via JSON.stringify (single-line,
+      // no raw control chars), so this only bites a non-conforming publisher.
+      const safeData = message.replace(/\r\n|\r|\n/g, '\ndata: ');
       // No `id:` line — see SSE-GW-2 comment in the writer below.
       const frame = `event: ${safeType}\ndata: ${safeData}\n\n`;
       const isFinished = parsed.type === 'run-finished';
