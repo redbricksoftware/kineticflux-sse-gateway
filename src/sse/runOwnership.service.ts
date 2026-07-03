@@ -51,8 +51,10 @@ export class RunOwnershipService {
    */
   private readonly negCacheTtlMs = parseNumericEnv('SVC_RUN_OWNER_NEG_CACHE_TTL_MS', 5000);
 
-  /** Cap to bound memory usage in long-running gateway processes. */
-  private static readonly CACHE_MAX_SIZE = 10_000;
+  /** Cap to bound memory usage in long-running gateway processes.
+   * Env-overridable (SVC_RUN_OWNER_CACHE_MAX_SIZE) so the hard cap is tunable
+   * and testable. */
+  private readonly cacheMaxSize = parseNumericEnv('SVC_RUN_OWNER_CACHE_MAX_SIZE', 10_000);
 
   // SSE-GW-7: Per-org miss-rate limiter. An authenticated org member who probes
   // distinct non-owned run UUIDs drives one svc internal call per distinct miss
@@ -69,7 +71,24 @@ export class RunOwnershipService {
   /** In-memory TTL cache: flowRunId → { org, expiresAt }. */
   private readonly cache = new Map<string, CacheEntry>();
 
+  /**
+   * SSE-PERF-005: in-flight ownership lookups, keyed by flowRunId. When several
+   * org members open the stream for the same run simultaneously (a team watching
+   * a run start), the first cache-miss registers its Promise here and every
+   * concurrent miss awaits the SAME promise instead of firing its own
+   * HMAC-signed svc call — collapsing an N-way fan-out to one request and
+   * charging the per-org miss-rate limiter once per distinct fetch, not once per
+   * viewer (which previously let a burst of legitimate concurrent viewers burn
+   * the miss budget and get spuriously 403'd).
+   */
+  private readonly inflight = new Map<string, Promise<string | null>>();
+
   constructor(private readonly logger: KFLogger) {}
+
+  /** Current number of cached ownership entries (memory-bounding observability). */
+  get cacheEntryCount(): number {
+    return this.cache.size;
+  }
 
   /**
    * SSE-GW-7: Checks and increments the per-org miss counter. Returns false if the
@@ -146,12 +165,36 @@ export class RunOwnershipService {
       return cached.org;
     }
 
+    // SSE-PERF-005: coalesce concurrent misses for the same run. If a lookup is
+    // already in flight, await it instead of firing a duplicate svc call — and
+    // skip the miss-rate charge below, so concurrent viewers of one run count as
+    // a single miss.
+    const existing = this.inflight.get(flowRunId);
+    if (existing) return existing;
+
     // SSE-GW-7: Gate cache-miss fetches against the per-org miss-rate limit.
-    // Cache hits (above) bypass the limiter — only non-cached lookups count.
+    // Cache hits (above) and coalesced in-flight callers bypass the limiter —
+    // only a NEW distinct fetch counts.
     if (orgId && !this.checkAndIncrMissRate(orgId)) {
       return null; // rate-limited; fail-closed
     }
 
+    const lookup = this.fetchOwner(flowRunId, requestId, parsed, token);
+    this.inflight.set(flowRunId, lookup);
+    try {
+      return await lookup;
+    } finally {
+      this.inflight.delete(flowRunId);
+    }
+  }
+
+  /**
+   * Performs the actual HMAC-signed svc ownership fetch and caches the result.
+   * Extracted so getRunOrg can coalesce concurrent callers onto one call
+   * (SSE-PERF-005). `parsed` is the already-validated, path-less origin and
+   * `token` the (already-non-empty) internal token.
+   */
+  private async fetchOwner(flowRunId: string, requestId: string | undefined, parsed: URL, token: string): Promise<string | null> {
     // HMAC boundary note (SSE-GW-10): flowRunId is UUID-constrained by ParseUUIDPipe
     // (controller), so encodeURIComponent produces an identical byte sequence to the raw
     // UUID — no percent-encoding occurs. svc reconstructs the signed path from request.url's
@@ -214,7 +257,7 @@ export class RunOwnershipService {
       }
     }
     // Hard cap: if still at max after sweep, clear entirely.
-    if (this.cache.size >= RunOwnershipService.CACHE_MAX_SIZE) {
+    if (this.cache.size >= this.cacheMaxSize) {
       this.cache.clear();
     }
     this.cache.set(flowRunId, { org, expiresAt });

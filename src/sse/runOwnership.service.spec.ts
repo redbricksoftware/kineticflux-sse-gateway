@@ -292,6 +292,107 @@ describe('RunOwnershipService', () => {
     delete process.env.SVC_RUN_OWNER_MAX_MISSES;
   });
 
+  // ── SSE-PERF-005: single-flight coalescing of concurrent cache misses ────────
+  it('SSE-PERF-005: coalesces concurrent cache-miss lookups for the same run into a single fetch', async () => {
+    let resolveFetch!: (r: MockResponse) => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<MockResponse>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    // Three concurrent viewers open the stream for the same still-uncached run.
+    const p1 = service.getRunOrg(RUN, undefined, ORG);
+    const p2 = service.getRunOrg(RUN, undefined, ORG);
+    const p3 = service.getRunOrg(RUN, undefined, ORG);
+    await Promise.resolve();
+
+    resolveFetch({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1); // ONE svc call, not three
+    expect([r1, r2, r3]).toEqual([ORG, ORG, ORG]);
+  });
+
+  it('SSE-PERF-005: concurrent same-run viewers charge the miss-rate limiter once, not once per caller', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '1'; // only ONE miss allowed per window
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    let resolveFetch!: (r: MockResponse) => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<MockResponse>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    // Three concurrent viewers of the SAME run. Without coalescing the 2nd/3rd
+    // each charge the limiter and get rate-limited to null; with coalescing the
+    // single fetch is charged once and all three receive the org.
+    const ps = [s.getRunOrg(RUN, undefined, ORG), s.getRunOrg(RUN, undefined, ORG), s.getRunOrg(RUN, undefined, ORG)];
+    await Promise.resolve();
+    resolveFetch({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    const results = await Promise.all(ps);
+
+    expect(results).toEqual([ORG, ORG, ORG]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('SSE-PERF-005: after the in-flight lookup settles, a later miss fetches again (map is cleared)', async () => {
+    jest.useFakeTimers();
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: () => Promise.resolve({}) });
+    await service.getRunOrg(RUN2, undefined, ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Past the negative TTL → cache miss again; the in-flight entry from the first
+    // call must have been removed, so this issues a fresh fetch (not a stuck promise).
+    jest.advanceTimersByTime(6000);
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    await expect(service.getRunOrg(RUN2, undefined, ORG)).resolves.toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // ── SSE-TEST-003: storeCache eviction (expired sweep + hard-cap clear) ────────
+  it('SSE-TEST-003: sweeps expired entries on insert so the cache does not grow unbounded', async () => {
+    jest.useFakeTimers();
+    // RUN → negative entry (short 5s TTL).
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: () => Promise.resolve({}) });
+    await service.getRunOrg(RUN, undefined, ORG);
+    expect(service.cacheEntryCount).toBe(1);
+
+    // Advance past the negative TTL so RUN's entry is now expired.
+    jest.advanceTimersByTime(6000);
+
+    // Inserting a second run must SWEEP the expired RUN entry (delete it), not just
+    // bypass it on read — so the map size stays bounded.
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    await service.getRunOrg(RUN2, undefined, ORG);
+    expect(service.cacheEntryCount).toBe(1); // only RUN2 remains; RUN was swept
+  });
+
+  it('SSE-TEST-003: clears the cache when it is still at the hard cap after the sweep', async () => {
+    process.env.SVC_RUN_OWNER_CACHE_MAX_SIZE = '3';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+
+    // Fill to the cap with 3 distinct, unexpired runs.
+    for (let i = 0; i < 3; i++) {
+      const uuid = `${i.toString().padStart(8, '0')}-0000-0000-0000-000000000000`;
+      await s.getRunOrg(uuid, undefined, ORG);
+    }
+    expect(s.cacheEntryCount).toBe(3);
+
+    // A 4th insert: sweep finds nothing expired, so the cache is still at cap → it
+    // is cleared entirely (cold cache preferred over unbounded growth), then the
+    // 4th entry is stored.
+    await s.getRunOrg('aaaaaaaa-0000-0000-0000-000000000000', undefined, ORG);
+    expect(s.cacheEntryCount).toBe(1);
+
+    delete process.env.SVC_RUN_OWNER_CACHE_MAX_SIZE;
+  });
+
   // ── SEC-3: HMAC wire-format contract test ─────────────────────────────────
   //
   // This oracle MIRRORS `svc/src/artifacts/guards/hmac-verifier.ts`.
