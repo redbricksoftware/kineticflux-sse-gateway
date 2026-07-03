@@ -1,4 +1,4 @@
-import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv } from './bootValidation.js';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv, parseNumericEnv } from './bootValidation.js';
 
 describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('allows any value in development', () => {
@@ -92,6 +92,43 @@ describe('validateNumericEnv (SSE-GW-11/SSE-GW-7: boot-time numeric env validati
   });
   it('throws for Infinity', () => {
     expect(() => validateNumericEnv('X', 'Infinity', 5)).toThrow(/X must be a positive finite number/);
+  });
+});
+
+// SSE-BUG-002: the services must consume the SAME ''-means-default semantics the
+// boot gate uses. `Number('')` is 0, so a set-but-empty env var (a common k8s
+// manifest artifact) previously sailed through validateNumericEnv at boot yet
+// parsed to 0 at runtime — silently disabling the SSE surface (0-cap, instant
+// reap, 0ms heartbeat). parseNumericEnv reads process.env with the boot gate's
+// exact semantics so the two can never diverge.
+describe('parseNumericEnv (SSE-BUG-002: runtime reads match the boot gate semantics)', () => {
+  const KEY = 'SSE_TEST_NUMERIC_ENV';
+  afterEach(() => {
+    delete process.env[KEY];
+  });
+
+  it('returns the default when the env var is unset', () => {
+    delete process.env[KEY];
+    expect(parseNumericEnv(KEY, 50)).toBe(50);
+  });
+
+  it('returns the default when the env var is set but EMPTY (the Number("")===0 trap)', () => {
+    process.env[KEY] = '';
+    expect(parseNumericEnv(KEY, 50)).toBe(50);
+  });
+
+  it('returns the parsed value for a valid positive number', () => {
+    process.env[KEY] = '15000';
+    expect(parseNumericEnv(KEY, 50)).toBe(15000);
+  });
+
+  it('falls back to the default for a non-finite or non-positive value (defensive; boot already threw)', () => {
+    process.env[KEY] = 'abc';
+    expect(parseNumericEnv(KEY, 50)).toBe(50);
+    process.env[KEY] = '0';
+    expect(parseNumericEnv(KEY, 50)).toBe(50);
+    process.env[KEY] = '-5';
+    expect(parseNumericEnv(KEY, 50)).toBe(50);
   });
 });
 

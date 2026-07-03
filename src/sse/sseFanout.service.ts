@@ -5,6 +5,7 @@ import type { Redis } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
 import { runEventsChannel } from '../constants.js';
 import { SUBSCRIBER_REDIS } from '../redis/tokens.js';
+import { parseNumericEnv } from '../bootValidation.js';
 import { OrgSlotAccountingService } from './orgSlotAccounting.service.js';
 
 /**
@@ -28,7 +29,7 @@ type Writer = (ch: string, pf: ParsedFrame) => void;
 
 @Injectable()
 export class SseFanoutService implements OnModuleInit {
-  private readonly perOrgLimit = Number(process.env.SSE_PER_ORG_LIMIT ?? 50);
+  private readonly perOrgLimit = parseNumericEnv('SSE_PER_ORG_LIMIT', 50);
   // SECURITY/RELIABILITY (audit HIGH: dead-connection reaping). A SSE comment
   // heartbeat keeps reverse-proxies from closing idle connections and lets the
   // client detect a dead stream; the idle timeout reclaims a per-org slot when
@@ -36,8 +37,8 @@ export class SseFanoutService implements OnModuleInit {
   // gateway restart between publish and subscribe drops it), which otherwise
   // leaks the slot until the connection is pruned as stale and can exhaust the
   // org's cap in the meantime (see OrgSlotAccountingService, SSE-PERF-001).
-  private readonly heartbeatMs = Number(process.env.SSE_HEARTBEAT_MS ?? 15_000);
-  private readonly idleTimeoutMs = Number(process.env.SSE_IDLE_TIMEOUT_MS ?? 10 * 60 * 1000);
+  private readonly heartbeatMs = parseNumericEnv('SSE_HEARTBEAT_MS', 15_000);
+  private readonly idleTimeoutMs = parseNumericEnv('SSE_IDLE_TIMEOUT_MS', 10 * 60 * 1000);
 
   /** channel -> set of per-connection writers. Exactly one Redis SUBSCRIBE per channel. */
   private readonly channels = new Map<string, Set<Writer>>();

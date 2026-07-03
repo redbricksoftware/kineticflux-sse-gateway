@@ -1,4 +1,4 @@
-import { ForbiddenException, HttpStatus } from '@nestjs/common';
+import { ForbiddenException, HttpStatus, ServiceUnavailableException, InternalServerErrorException } from '@nestjs/common';
 import type { ArgumentsHost } from '@nestjs/common';
 import { KFLogger } from '@kineticflux/logger';
 import { GlobalExceptionFilter } from './httpException.filter.js';
@@ -78,6 +78,46 @@ describe('GlobalExceptionFilter', () => {
     expect(res.json).toHaveBeenCalledWith({ statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'Internal Server Error' });
     expect(logger.error).toHaveBeenCalledTimes(1);
     expect(logger.error).toHaveBeenCalledWith('Unhandled error', { err: boom });
+  });
+
+  // SSE-XUX-001: a deliberate 5xx HttpException (e.g. /ready 503 'redis
+  // unavailable') must keep its diagnostic message and be logged at WARN, not
+  // logged as ERROR 'Unhandled error' with a rewritten body.
+  it('passes through a 503 ServiceUnavailableException message and logs it at WARN, not ERROR (SSE-XUX-001)', () => {
+    const res = makeResponseMock();
+    const host = makeHost(res);
+
+    filter.catch(new ServiceUnavailableException('redis unavailable'), host);
+
+    expect(res.status).toHaveBeenCalledWith(HttpStatus.SERVICE_UNAVAILABLE);
+    expect(res.json).toHaveBeenCalledWith({ statusCode: HttpStatus.SERVICE_UNAVAILABLE, message: 'redis unavailable' });
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs a 500 InternalServerErrorException HttpException at WARN and passes its message through (SSE-XUX-001)', () => {
+    const res = makeResponseMock();
+    const host = makeHost(res);
+
+    filter.catch(new InternalServerErrorException('explicit downstream failure'), host);
+
+    expect(res.status).toHaveBeenCalledWith(HttpStatus.INTERNAL_SERVER_ERROR);
+    expect(res.json).toHaveBeenCalledWith({ statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'explicit downstream failure' });
+    // A deliberate HttpException is not an unhandled crash — WARN, never ERROR.
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('still logs a raw non-HttpException 5xx at ERROR with the generic body (SSE-XUX-001 regression guard)', () => {
+    const res = makeResponseMock();
+    const host = makeHost(res);
+    const boom = new Error('kaboom');
+
+    filter.catch(boom, host);
+
+    expect(res.json).toHaveBeenCalledWith({ statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'Internal Server Error' });
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 
   it('does not write to a response that has already sent headers', () => {

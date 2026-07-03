@@ -3,6 +3,7 @@ import type { Redis } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
 import { COMMAND_REDIS } from '../redis/tokens.js';
 import { sseLiveConnectionsKey } from '../constants.js';
+import { parseNumericEnv } from '../bootValidation.js';
 
 /** Safety-net TTL on the whole per-org ZSET key: pure memory GC for an org that
  * goes fully idle (no admit/touch calls at all). It is NOT the correctness
@@ -54,9 +55,9 @@ export interface AdmitResult {
  */
 @Injectable()
 export class OrgSlotAccountingService {
-  private readonly perOrgLimit = Number(process.env.SSE_PER_ORG_LIMIT ?? 50);
+  private readonly perOrgLimit = parseNumericEnv('SSE_PER_ORG_LIMIT', 50);
   // Tolerate up to 2 missed heartbeats before treating a connection as dead.
-  private readonly staleAfterMs = Number(process.env.SSE_HEARTBEAT_MS ?? 15_000) * 3;
+  private readonly staleAfterMs = parseNumericEnv('SSE_HEARTBEAT_MS', 15_000) * 3;
 
   constructor(
     @Inject(COMMAND_REDIS) private readonly command: Redis,

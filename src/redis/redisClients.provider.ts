@@ -1,11 +1,44 @@
 import { type Provider, type OnModuleDestroy } from '@nestjs/common';
-import { Redis } from 'ioredis';
+import { Redis, type RedisOptions } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
 import { SUBSCRIBER_REDIS, COMMAND_REDIS } from './tokens.js';
 
-function makeClient(role: string, logger: KFLogger): Redis {
+/** ioredis client roles. */
+export type RedisRole = 'subscriber' | 'command';
+
+/**
+ * SSE-PERF-004: per-role ioredis options.
+ *
+ * The COMMAND client backs admission (OrgSlotAccountingService), slot release,
+ * and the /ready PING. With the old `maxRetriesPerRequest: null` + default
+ * offline queue, every command sat in an unbounded in-memory queue FOREVER
+ * during a Redis outage — admission hung pre-headers, /ready never returned its
+ * 503, and the queue grew without bound. Give the command client:
+ *   - a FINITE `maxRetriesPerRequest`, so a command queued during an outage is
+ *     flushed with an error after N reconnect attempts instead of waiting
+ *     forever (admission then fail-opens, /ready then throws its 503); and
+ *   - a `commandTimeout` (SSE_REDIS_COMMAND_TIMEOUT_MS, default 5s) as a hard
+ *     per-command deadline once a command is in flight.
+ *
+ * The SUBSCRIBER client keeps `maxRetriesPerRequest: null` and no commandTimeout:
+ * SUBSCRIBE is long-lived and must survive extended reconnects so ioredis can
+ * auto-resubscribe the channel set (SSE-GW-14).
+ */
+export function buildRedisOptions(role: RedisRole): RedisOptions {
+  if (role === 'subscriber') {
+    return { maxRetriesPerRequest: null, lazyConnect: false };
+  }
+  const commandTimeoutMs = Number(process.env.SSE_REDIS_COMMAND_TIMEOUT_MS);
+  return {
+    maxRetriesPerRequest: 3,
+    commandTimeout: Number.isFinite(commandTimeoutMs) && commandTimeoutMs > 0 ? commandTimeoutMs : 5000,
+    lazyConnect: false,
+  };
+}
+
+function makeClient(role: RedisRole, logger: KFLogger): Redis {
   const url = process.env.STREAM_REDIS_URL ?? process.env.REDIS_URL ?? 'redis://localhost:6379';
-  const client = new Redis(url, { maxRetriesPerRequest: null, lazyConnect: false });
+  const client = new Redis(url, buildRedisOptions(role));
   client.on('error', (err) => logger.warn(`Redis ${role} error`, { err })); // observe, never crash
   // SSE-GW-14: Emit a WARN on reconnect so event gaps are observable in logs/metrics.
   // ioredis auto-resubscribes dynamically-added SUBSCRIBE channels on reconnect

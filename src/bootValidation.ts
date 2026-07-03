@@ -88,6 +88,26 @@ export function validateNumericEnv(name: string, value: string | undefined, defa
 }
 
 /**
+ * Runtime read of a numeric env var, using the SAME ''-means-default semantics
+ * validateNumericEnv enforces at boot (SSE-BUG-002).
+ *
+ * The services previously re-parsed process.env with `Number(process.env.X ??
+ * default)`, but `Number('') === 0`, so a set-but-empty env var (a common
+ * k8s/compose manifest artifact, e.g. `SSE_PER_ORG_LIMIT=`) sailed through the
+ * boot gate yet became 0 at runtime — silently disabling the SSE surface
+ * (0-cap → 429 all, 0 idle → instant reap, 0ms heartbeat → busy loop). Routing
+ * every runtime read through this helper keeps boot validation and runtime
+ * parsing from diverging. A non-finite/non-positive value falls back to the
+ * default defensively (boot validation has already thrown on such a value).
+ */
+export function parseNumericEnv(name: string, defaultVal: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return defaultVal;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : defaultVal;
+}
+
+/**
  * Parses + requires CORS_ALLOWED_ORIGINS outside development. Returns the
  * trimmed, non-empty origin list (empty in dev). No '*' reflection.
  */

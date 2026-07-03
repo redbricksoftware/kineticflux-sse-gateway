@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { KFLogger } from '@kineticflux/logger';
 import { internalHmacCanonicalStringV2 } from '@kineticflux/shared-dto/network';
+import { parseNumericEnv } from '../bootValidation.js';
 
 /**
  * Resolves a flow run's owning organizationId so the SSE controller can gate
@@ -36,19 +37,19 @@ interface MissCounter {
 @Injectable()
 export class RunOwnershipService {
   /** Per-request timeout for the internal call. Override via env for slow envs. */
-  private readonly timeoutMs = Number(process.env.SVC_INTERNAL_TIMEOUT_MS ?? 5000);
+  private readonly timeoutMs = parseNumericEnv('SVC_INTERNAL_TIMEOUT_MS', 5000);
 
   /**
    * Positive-hit TTL: run→org is immutable once assigned, so 5 minutes is safe.
    * Override via SVC_RUN_OWNER_CACHE_TTL_MS.
    */
-  private readonly cacheTtlMs = Number(process.env.SVC_RUN_OWNER_CACHE_TTL_MS ?? 5 * 60 * 1000);
+  private readonly cacheTtlMs = parseNumericEnv('SVC_RUN_OWNER_CACHE_TTL_MS', 5 * 60 * 1000);
 
   /**
    * Negative-hit TTL: don't pin a not-yet-existing run forever — it may be
    * created soon after the first miss. Override via SVC_RUN_OWNER_NEG_CACHE_TTL_MS.
    */
-  private readonly negCacheTtlMs = Number(process.env.SVC_RUN_OWNER_NEG_CACHE_TTL_MS ?? 5000);
+  private readonly negCacheTtlMs = parseNumericEnv('SVC_RUN_OWNER_NEG_CACHE_TTL_MS', 5000);
 
   /** Cap to bound memory usage in long-running gateway processes. */
   private static readonly CACHE_MAX_SIZE = 10_000;
@@ -60,8 +61,8 @@ export class RunOwnershipService {
   // drive within a rolling window. This is in-process only — multi-replica
   // deployments do not aggregate across instances; the per-instance advisory cap
   // is acceptable given the SSE per-org connection limit is also per-instance.
-  private readonly maxMissesPerWindow = Number(process.env.SVC_RUN_OWNER_MAX_MISSES ?? 20);
-  private readonly missWindowMs = Number(process.env.SVC_RUN_OWNER_MISS_WINDOW_MS ?? 60_000);
+  private readonly maxMissesPerWindow = parseNumericEnv('SVC_RUN_OWNER_MAX_MISSES', 20);
+  private readonly missWindowMs = parseNumericEnv('SVC_RUN_OWNER_MISS_WINDOW_MS', 60_000);
   /** orgId → { count, windowStart }. Pruned lazily on each access for the same org. */
   private readonly orgMissCounters = new Map<string, MissCounter>();
 
