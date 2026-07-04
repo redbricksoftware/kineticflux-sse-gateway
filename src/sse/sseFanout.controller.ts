@@ -1,9 +1,9 @@
-import { Controller, ForbiddenException, Get, Param, ParseUUIDPipe, Req, Res, UseGuards } from '@nestjs/common';
+import { Controller, ForbiddenException, Get, HttpException, HttpStatus, Param, ParseUUIDPipe, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { PermissionENUM } from '@kineticflux/shared-dto/enums/permission.enum';
 import { SseAuthGuard, type AuthenticatedRequest } from '../auth/auth.guard.js';
 import { evaluateUserPermissions } from '../auth/permissionEvaluator.js';
-import { RunOwnershipService } from './runOwnership.service.js';
+import { RunOwnershipRateLimitedError, RunOwnershipService } from './runOwnership.service.js';
 import { SseFanoutService } from './sseFanout.service.js';
 
 @Controller('organizations/:orgId/runs/:flowRunId/events')
@@ -43,7 +43,22 @@ export class SseFanoutController {
     // header. Only a plain string is threaded through for log correlation.
     const rawRequestId = req.headers?.['x-request-id'];
     const requestId = typeof rawRequestId === 'string' ? rawRequestId : undefined;
-    const runOrg = await this.runOwnership.getRunOrg(flowRunId, requestId, orgId);
+    // SSE-SEC-006 / SSE-BUG-006 / SSE-ARCH-007: the ownership miss-rate limiter is
+    // keyed per (org, user) and charges ONLY non-owned lookups, so a legitimate
+    // first viewer of a new own-org run never trips it. If it IS tripped (a user
+    // probing non-owned run UUIDs), surface a distinguishable 429 with Retry-After
+    // — NOT a 403 that a client cannot tell apart from a real authz denial — so
+    // the browser's EventSource backs off instead of hammering the retry loop.
+    let runOrg: string | null;
+    try {
+      runOrg = await this.runOwnership.getRunOrg(flowRunId, requestId, orgId, user.userId);
+    } catch (err) {
+      if (err instanceof RunOwnershipRateLimitedError) {
+        res.setHeader('Retry-After', String(err.retryAfterSeconds));
+        throw new HttpException('Too Many Requests', HttpStatus.TOO_MANY_REQUESTS);
+      }
+      throw err;
+    }
     if (runOrg === null || runOrg !== orgId) throw new ForbiddenException();
 
     await this.fanout.subscribe(flowRunId, orgId, res);

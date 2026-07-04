@@ -31,10 +31,30 @@ interface CacheEntry {
   expiresAt: number;
 }
 
-/** Per-org miss-counter entry for the SSE-GW-7 rate-limiter. */
+/** Per-(org,user) miss-counter entry for the SSE-GW-7 rate-limiter. */
 interface MissCounter {
   count: number;
   windowStart: number;
+}
+
+/**
+ * Thrown by getRunOrg when the caller's ownership-miss budget is exhausted
+ * (SSE-SEC-006 / SSE-BUG-006 / SSE-ARCH-007). This is a DISTINCT signal from the
+ * fail-closed `null` return (which the controller maps to 403 "not owned"): a
+ * rate-limited lookup is a "retry later" condition, so the controller maps this
+ * to HTTP 429 with a `Retry-After` header instead of a 403 that clients cannot
+ * tell apart from a real authorization denial.
+ */
+export class RunOwnershipRateLimitedError extends Error {
+  constructor(public readonly retryAfterMs: number) {
+    super('Run-ownership miss-rate limit exceeded');
+    this.name = 'RunOwnershipRateLimitedError';
+  }
+
+  /** Retry-After in whole seconds (>=1), for the HTTP header. */
+  get retryAfterSeconds(): number {
+    return Math.max(1, Math.ceil(this.retryAfterMs / 1000));
+  }
 }
 
 @Injectable()
@@ -59,21 +79,34 @@ export class RunOwnershipService {
    * and testable. */
   private readonly cacheMaxSize = parseNumericEnv('SVC_RUN_OWNER_CACHE_MAX_SIZE', 10_000);
 
-  // SSE-GW-7: Per-org miss-rate limiter. An authenticated org member who probes
-  // distinct non-owned run UUIDs drives one svc internal call per distinct miss
-  // (the 5s negative TTL means each distinct UUID triggers a fresh fetch within
-  // its window). The limiter caps how many cache-miss fetches a single org can
-  // drive within a fixed window (anchored at the first miss). This counter is
-  // in-process only — multi-replica deployments do not aggregate across
-  // instances, so the effective cap is N×maxMissesPerWindow for N replicas.
-  // Unlike this limiter, the per-org SSE *connection* cap is Redis-backed
-  // (OrgSlotAccountingService ZSET) and therefore cluster-global; the
-  // per-instance miss limiter is an accepted advisory approximation (moving it
-  // to a Redis INCR+EXPIRE would unify the two scopes).
+  // SSE-GW-7: Ownership-miss rate limiter. Purpose: cap how many cache-miss svc
+  // calls a single authenticated user can drive by probing distinct non-owned /
+  // non-existent run UUIDs within a fixed window (the 5s negative TTL means each
+  // distinct UUID triggers a fresh fetch).
+  //
+  // Two semantics this limiter MUST get right (SSE-SEC-006/BUG-006/ARCH-007):
+  //  1. Keyed per (orgId, userId), NOT per org. One member probing cannot exhaust
+  //     the whole org's budget and deny colleagues (insider-DoS). userId comes
+  //     from the authenticated request; org-only is a defensive fallback.
+  //  2. Only CHARGEABLE misses count against the budget — a lookup that fails to
+  //     resolve to the caller's own org: unknown run (null), fetch/HTTP error
+  //     (null), or a run owned by a DIFFERENT org (a probe). A positive lookup
+  //     that resolves to the caller's OWN org is legitimate first-viewer traffic
+  //     (every newly created run is a cache miss for its first viewer) and MUST
+  //     NOT consume the budget — otherwise an org legitimately starting
+  //     >maxMissesPerWindow runs/min gets spurious 429s. Charging therefore
+  //     happens AFTER the fetch, based on the outcome — never before it.
+  //
+  // This counter is in-process only — multi-replica deployments do not aggregate
+  // across instances, so the effective cap is N×maxMissesPerWindow per user for N
+  // replicas. Unlike this limiter, the per-org SSE *connection* cap is
+  // Redis-backed (OrgSlotAccountingService ZSET) and therefore cluster-global;
+  // the per-instance miss limiter is an accepted advisory approximation (moving
+  // it to a Redis INCR+EXPIRE would unify the two scopes).
   private readonly maxMissesPerWindow = parseNumericEnv('SVC_RUN_OWNER_MAX_MISSES', 20);
   private readonly missWindowMs = parseNumericEnv('SVC_RUN_OWNER_MISS_WINDOW_MS', 60_000);
-  /** orgId → { count, windowStart }. Pruned lazily on each access for the same org. */
-  private readonly orgMissCounters = new Map<string, MissCounter>();
+  /** `${orgId}\n${userId}` → { count, windowStart }. Pruned lazily on the same key. */
+  private readonly missCounters = new Map<string, MissCounter>();
 
   /** In-memory TTL cache: flowRunId → { org, expiresAt }. */
   private readonly cache = new Map<string, CacheEntry>();
@@ -98,28 +131,52 @@ export class RunOwnershipService {
   }
 
   /**
-   * SSE-GW-7: Checks and increments the per-org miss counter. Returns false if the
-   * org has exceeded the miss-rate cap and the caller should short-circuit to null.
-   * Pass orgId only when doing a cache-miss fetch (not on positive cache hits).
+   * SSE-GW-7: Per-(org,user) limiter key. Keying on the user — not just the org —
+   * ensures one member probing non-owned run UUIDs cannot exhaust the budget for
+   * their colleagues (SSE-SEC-006). userId is always present on an authenticated
+   * request; org-only is a defensive fallback for the (unused) no-user path.
    */
-  private checkAndIncrMissRate(orgId: string): boolean {
+  private missKey(orgId: string, userId?: string): string {
+    return userId ? `${orgId}\n${userId}` : orgId;
+  }
+
+  /**
+   * SSE-GW-7 gate (pure — does NOT mutate the counter). Returns the number of ms
+   * remaining in the current window if the key is already at/over the miss cap
+   * (caller must short-circuit and signal 429), or `null` if a fetch is allowed.
+   * Charging is deferred to `chargeMiss`, called only on a chargeable miss.
+   */
+  private missGateRemainingMs(key: string): number | null {
+    const entry = this.missCounters.get(key);
+    if (!entry) return null;
+    const elapsed = Date.now() - entry.windowStart;
+    if (elapsed >= this.missWindowMs) return null; // window rolled → allowed
+    if (entry.count >= this.maxMissesPerWindow) return this.missWindowMs - elapsed;
+    return null; // under budget
+  }
+
+  /**
+   * SSE-GW-7: charge one chargeable miss against the per-(org,user) budget. Called
+   * ONLY after a fetch that failed to resolve to the caller's own org (unknown
+   * run, error, or a cross-org run) — never for a legitimate own-org resolution.
+   */
+  private chargeMiss(key: string): void {
     const now = Date.now();
-    const entry = this.orgMissCounters.get(orgId);
+    const entry = this.missCounters.get(key);
     if (!entry || now - entry.windowStart >= this.missWindowMs) {
-      // New window: reset counter.
-      this.orgMissCounters.set(orgId, { count: 1, windowStart: now });
-      return true; // allowed
-    }
-    if (entry.count >= this.maxMissesPerWindow) {
-      this.logger.warn('Run-ownership miss-rate limit reached; suppressing fetch (SSE-GW-7)', {
-        orgId,
-        misses: entry.count,
-        windowMs: this.missWindowMs,
-      });
-      return false; // rate-limited
+      this.missCounters.set(key, { count: 1, windowStart: now });
+      return;
     }
     entry.count += 1;
-    return true; // allowed
+  }
+
+  /**
+   * SSE-BUG-006/ARCH-007: a lookup is a CHARGEABLE miss (counts against the
+   * anti-probing budget) only when it does not resolve to the caller's own org.
+   * A positive own-org resolution is legitimate first-viewer traffic and is free.
+   */
+  private isChargeableMiss(resolved: string | null, callerOrgId: string): boolean {
+    return resolved !== callerOrgId;
   }
 
   /**
@@ -133,10 +190,17 @@ export class RunOwnershipService {
    * @param requestId  Optional correlation id threaded from the HTTP request.
    *                   When omitted a fresh UUID is minted. NOT cache-keyed.
    * @param orgId      Optional caller's org (used by the SSE-GW-7 miss-rate limiter).
-   *                   When supplied, cache-miss fetches are gated against the per-org
-   *                   cap; cache hits bypass the limiter.
+   *                   When supplied, cache-miss fetches are gated against the
+   *                   per-(org,user) miss cap; cache hits and coalesced in-flight
+   *                   callers bypass the limiter.
+   * @param userId     Optional caller's user id — pairs with orgId to key the
+   *                   miss-rate limiter per user (SSE-SEC-006) so one member's
+   *                   probing cannot exhaust a colleague's budget.
+   * @throws RunOwnershipRateLimitedError when the caller's miss budget is
+   *                   exhausted — a distinct "retry later" signal (controller →
+   *                   429) versus the fail-closed `null` return (controller → 403).
    */
-  async getRunOrg(flowRunId: string, requestId?: string, orgId?: string): Promise<string | null> {
+  async getRunOrg(flowRunId: string, requestId?: string, orgId?: string, userId?: string): Promise<string | null> {
     const baseUrl = process.env.SVC_INTERNAL_URL;
     const token = process.env.SVC_INTERNAL_TOKEN;
     if (!baseUrl || !token) {
@@ -174,19 +238,40 @@ export class RunOwnershipService {
 
     // SSE-PERF-005: coalesce concurrent misses for the same run. If a lookup is
     // already in flight, await it instead of firing a duplicate svc call — and
-    // skip the miss-rate charge below, so concurrent viewers of one run count as
-    // a single miss.
+    // skip the miss-rate gate/charge below, so concurrent viewers of one run
+    // count as a single miss.
     const existing = this.inflight.get(flowRunId);
     if (existing) return existing;
 
-    // SSE-GW-7: Gate cache-miss fetches against the per-org miss-rate limit.
-    // Cache hits (above) and coalesced in-flight callers bypass the limiter —
-    // only a NEW distinct fetch counts.
-    if (orgId && !this.checkAndIncrMissRate(orgId)) {
-      return null; // rate-limited; fail-closed
+    // SSE-GW-7 gate: block a NEW cache-miss fetch only when the caller's
+    // per-(org,user) budget is ALREADY exhausted by prior chargeable misses.
+    // This does NOT charge — legitimate own-org lookups (charged below only if
+    // they turn out to be misses) never trip the gate (SSE-BUG-006/ARCH-007).
+    // Cache hits and coalesced in-flight callers never reach here.
+    const missKey = orgId ? this.missKey(orgId, userId) : undefined;
+    if (missKey !== undefined) {
+      const remainingMs = this.missGateRemainingMs(missKey);
+      if (remainingMs !== null) {
+        this.logger.warn('Run-ownership miss-rate limit reached; suppressing fetch (SSE-GW-7)', {
+          orgId,
+          userId,
+          windowMs: this.missWindowMs,
+        });
+        // Distinct from the fail-closed null: signal a retry-able 429, not a 403.
+        throw new RunOwnershipRateLimitedError(remainingMs);
+      }
     }
 
-    const lookup = this.fetchOwner(flowRunId, requestId, parsed, token);
+    // SSE-GW-7 charge: after the fetch settles, count it against the budget ONLY
+    // if it is a chargeable miss (did not resolve to the caller's own org). The
+    // charge is chained onto the in-flight promise so it runs exactly once per
+    // distinct fetch, not once per coalesced caller (SSE-PERF-005).
+    const lookup = this.fetchOwner(flowRunId, requestId, parsed, token).then((resolved) => {
+      if (missKey !== undefined && orgId !== undefined && this.isChargeableMiss(resolved, orgId)) {
+        this.chargeMiss(missKey);
+      }
+      return resolved;
+    });
     this.inflight.set(flowRunId, lookup);
     try {
       return await lookup;

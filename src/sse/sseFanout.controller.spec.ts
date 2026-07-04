@@ -1,9 +1,9 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, HttpException } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { PermissionENUM } from '@kineticflux/shared-dto/enums/permission.enum';
 import { SseFanoutController } from './sseFanout.controller.js';
 import type { SseFanoutService } from './sseFanout.service.js';
-import type { RunOwnershipService } from './runOwnership.service.js';
+import { RunOwnershipRateLimitedError, type RunOwnershipService } from './runOwnership.service.js';
 import type { UserPermissionEntry } from '../auth/permissionEvaluator.js';
 
 function makeReq(user: { userId: string; userPermissions: UserPermissionEntry[] }): Request {
@@ -53,7 +53,7 @@ describe('SseFanoutController', () => {
 
       await controller.stream(orgA, runId, req, res);
 
-      expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA);
+      expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA, 'u1');
       expect(fanout.subscribe).toHaveBeenCalledWith(runId, orgA, res);
     });
 
@@ -85,7 +85,7 @@ describe('SseFanoutController', () => {
 
       await expect(controller.stream(orgA, runId, req, res)).rejects.toBeInstanceOf(ForbiddenException);
 
-      expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA);
+      expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA, 'u1');
       expect(fanout.subscribe).not.toHaveBeenCalled();
     });
 
@@ -94,7 +94,7 @@ describe('SseFanoutController', () => {
       ownership.getRunOrg.mockResolvedValueOnce(null);
 
       await expect(controller.stream(orgA, runId, req, res)).rejects.toBeInstanceOf(ForbiddenException);
-      expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA);
+      expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA, 'u1');
       expect(fanout.subscribe).not.toHaveBeenCalled();
     });
 
@@ -104,8 +104,33 @@ describe('SseFanoutController', () => {
 
       await controller.stream(orgA, runId, req, res);
 
-      expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA);
+      expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA, 'u1');
       expect(fanout.subscribe).toHaveBeenCalledWith(runId, orgA, res);
+    });
+  });
+
+  describe('ownership miss-rate limiter (SSE-SEC-006 / SSE-BUG-006 / SSE-ARCH-007)', () => {
+    const flowReadForOrgA = { userId: 'u1', userPermissions: [{ organizationId: orgA, permissions: [PermissionENUM.FLOW_READ] }] };
+
+    it('maps a RunOwnershipRateLimitedError to a 429 with a Retry-After header (not a 403)', async () => {
+      const req = makeReq(flowReadForOrgA);
+      ownership.getRunOrg.mockRejectedValueOnce(new RunOwnershipRateLimitedError(30_000));
+      const res429 = { setHeader: jest.fn() } as unknown as Response;
+
+      await controller.stream(orgA, runId, req, res429).then(
+        () => {
+          throw new Error('expected the controller to throw');
+        },
+        (err: unknown) => {
+          expect(err).toBeInstanceOf(HttpException);
+          expect((err as HttpException).getStatus()).toBe(429);
+        },
+      );
+
+      expect(res429.setHeader).toHaveBeenCalledWith('Retry-After', '30');
+      expect(fanout.subscribe).not.toHaveBeenCalled();
+      // A rate-limited lookup must NOT collapse into the 403 ownership path.
+      expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA, 'u1');
     });
   });
 });

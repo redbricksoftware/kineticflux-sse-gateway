@@ -11,7 +11,7 @@ import { SseFanoutController } from './sseFanout.controller.js';
 import { SseAuthGuard } from '../auth/auth.guard.js';
 import { TokenValidatorService } from '../auth/tokenValidator.service.js';
 import { buildJwtModuleOptions } from '../auth/jwtOptions.js';
-import { RunOwnershipService } from './runOwnership.service.js';
+import { RunOwnershipRateLimitedError, RunOwnershipService } from './runOwnership.service.js';
 import { SseFanoutService } from './sseFanout.service.js';
 import { GlobalExceptionFilter } from '../httpException.filter.js';
 
@@ -27,7 +27,7 @@ const RUN = '33333333-3333-3333-3333-333333333333';
 const ROUTE = (org: string, run: string): string => `/organizations/${org}/runs/${run}/events`;
 
 interface OwnershipMock {
-  getRunOrg: jest.Mock<Promise<string | null>, [flowRunId: string, requestId?: string, orgId?: string]>;
+  getRunOrg: jest.Mock<Promise<string | null>, [flowRunId: string, requestId?: string, orgId?: string, userId?: string]>;
 }
 interface FanoutMock {
   subscribe: jest.Mock<Promise<void>, [runId: string, orgId: string, res: Response]>;
@@ -43,7 +43,7 @@ describe('SseFanoutController (HTTP e2e — guard + pipe + RBAC + ownership)', (
   const memberToken = (orgId: string, permissions: PermissionENUM[]): Promise<string> => sign({ sub: 'user-1', userPermissions: [{ organizationId: orgId, permissions }] });
 
   beforeAll(async () => {
-    ownership = { getRunOrg: jest.fn<Promise<string | null>, [string, (string | undefined)?, (string | undefined)?]>().mockResolvedValue(ORG) };
+    ownership = { getRunOrg: jest.fn<Promise<string | null>, [string, (string | undefined)?, (string | undefined)?, (string | undefined)?]>().mockResolvedValue(ORG) };
     fanout = {
       subscribe: jest.fn<Promise<void>, [string, string, Response]>((_runId, _orgId, res) => {
         // Happy path: everything upstream passed — end a 200 so supertest doesn't hang on the SSE stream.
@@ -147,8 +147,21 @@ describe('SseFanoutController (HTTP e2e — guard + pipe + RBAC + ownership)', (
       .get(ROUTE(ORG, RUN))
       .set('Authorization', `Bearer ${token}`)
       .expect(200);
-    expect(ownership.getRunOrg).toHaveBeenCalledWith(RUN, undefined, ORG);
+    expect(ownership.getRunOrg).toHaveBeenCalledWith(RUN, undefined, ORG, 'user-1');
     expect(fanout.subscribe).toHaveBeenCalledWith(RUN, ORG, expect.anything());
+  });
+
+  // ── SSE-SEC-006 / SSE-BUG-006 / SSE-ARCH-007: rate-limited → 429, not 403 ─────
+  it('429 with Retry-After (NOT 403) when the ownership miss-rate limiter trips', async () => {
+    ownership.getRunOrg.mockRejectedValueOnce(new RunOwnershipRateLimitedError(45_000));
+    const token = await memberToken(ORG, [PermissionENUM.FLOW_READ]);
+    const resp = await request(app.getHttpServer() as Server)
+      .get(ROUTE(ORG, RUN))
+      .set('Authorization', `Bearer ${token}`)
+      .expect(429);
+    expect(resp.headers['retry-after']).toBe('45');
+    expect(ownership.getRunOrg).toHaveBeenCalledWith(RUN, undefined, ORG, 'user-1');
+    expect(fanout.subscribe).not.toHaveBeenCalled();
   });
 
   // ── SSE-TEST-005: ParseUUIDPipe on orgId/flowRunId ───────────────────────────

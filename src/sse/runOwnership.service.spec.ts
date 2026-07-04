@@ -1,7 +1,7 @@
 import { createHash, createHmac } from 'node:crypto';
 import type { KFLogger } from '@kineticflux/logger';
 import { internalHmacCanonicalStringV2 } from '@kineticflux/shared-dto/network';
-import { RunOwnershipService } from './runOwnership.service.js';
+import { RunOwnershipRateLimitedError, RunOwnershipService } from './runOwnership.service.js';
 
 /** Jest-mocked subset of KFLogger the service touches (warn/error). */
 interface LoggerMock {
@@ -25,10 +25,14 @@ interface MockResponse {
 type FetchMock = jest.Mock<Promise<MockResponse>, [url: string, init: { method: string; headers: Record<string, string>; signal: AbortSignal }]>;
 
 const ORG = '11111111-1111-1111-1111-111111111111';
+const OTHER_ORG = '22222222-2222-2222-2222-222222222222';
 const RUN = '33333333-3333-3333-3333-333333333333';
 const RUN2 = '44444444-4444-4444-4444-444444444444';
 const TOKEN = 'super-internal-token';
 const BASE = 'https://svc.internal:3000';
+
+/** Deterministic distinct run UUIDs for the miss-rate tests. */
+const runUuid = (i: number): string => `${i.toString().padStart(8, '0')}-0000-0000-0000-000000000000`;
 
 describe('RunOwnershipService', () => {
   let logger: LoggerMock;
@@ -248,45 +252,130 @@ describe('RunOwnershipService', () => {
     expect(logger.warn).toHaveBeenCalledWith('Run-ownership check returned non-2xx', expect.objectContaining({ status: 500 }));
   });
 
-  // ── SSE-GW-7: per-org miss-rate limiter ──────────────────────────────────
-  it('SSE-GW-7: suppresses fetch after maxMissesPerWindow distinct non-owned UUIDs from same org', async () => {
+  // ── SSE-GW-7 / SSE-SEC-006 / SSE-BUG-006 / SSE-ARCH-007: miss-rate limiter ──
+  it('SSE-GW-7: throws RunOwnershipRateLimitedError after maxMisses NEGATIVE lookups, suppressing further fetches', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '5';
     process.env.SVC_RUN_OWNER_MISS_WINDOW_MS = '60000';
     const limitedService = new RunOwnershipService(logger as unknown as KFLogger);
 
-    // Each call returns 404 (cache miss each time since each UUID is distinct).
+    // Each distinct UUID misses the cache and 404s → a chargeable miss.
     fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) });
 
-    const orgId = 'org-probe-1111-1111-1111-111111111111';
-    const results: Array<string | null> = [];
-    for (let i = 0; i < 25; i++) {
-      const uuid = `${i.toString().padStart(8, '0')}-0000-0000-0000-000000000000`;
-      results.push(await limitedService.getRunOrg(uuid, undefined, orgId));
-    }
+    const orgId = ORG;
+    const userId = 'prober-1';
 
-    // Fetch should have been called at most maxMissesPerWindow (5) times.
+    // First 5 distinct negatives resolve to null AND charge the budget.
+    for (let i = 0; i < 5; i++) {
+      await expect(limitedService.getRunOrg(runUuid(i), undefined, orgId, userId)).resolves.toBeNull();
+    }
     expect(fetchMock).toHaveBeenCalledTimes(5);
 
-    // All 25 results should be null (either 404 or rate-limited → null).
-    expect(results.every((r) => r === null)).toBe(true);
+    // The 6th distinct negative is over budget → rate-limited: THROWS (429 signal)
+    // and does NOT fetch svc again.
+    await expect(limitedService.getRunOrg(runUuid(5), undefined, orgId, userId)).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('miss-rate limit reached'), expect.objectContaining({ orgId, userId }));
 
     delete process.env.SVC_RUN_OWNER_MAX_MISSES;
     delete process.env.SVC_RUN_OWNER_MISS_WINDOW_MS;
   });
 
-  it('SSE-GW-7: cache-miss rate-limit does NOT apply to positive cache hits', async () => {
+  it('SSE-BUG-006/ARCH-007: legitimate positive (own-org) lookups NEVER consume the budget — >maxMisses distinct runs all resolve', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '3'; // tiny budget on purpose
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    // Every distinct run resolves POSITIVELY to the caller's own org.
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+
+    const userId = 'busy-org-viewer';
+    // Open 10 distinct own-org runs (>maxMisses) within one window: none is a
+    // chargeable miss, so none is rate-limited and each fetches exactly once.
+    for (let i = 0; i < 10; i++) {
+      await expect(s.getRunOrg(runUuid(i), undefined, ORG, userId)).resolves.toBe(ORG);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(10);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('SSE-SEC-006: per-(org,user) keying — one member exhausting their budget does NOT block a colleague in the same org', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) }); // all negatives (chargeable)
+
+    // The prober burns their 2-miss budget, then is rate-limited on the 3rd.
+    await expect(s.getRunOrg(runUuid(0), undefined, ORG, 'prober')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(1), undefined, ORG, 'prober')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(2), undefined, ORG, 'prober')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+
+    // A colleague in the SAME org has an independent budget — not affected by the
+    // prober. (Pre-fix: a single org-wide counter would 403 the colleague too.)
+    await expect(s.getRunOrg(runUuid(3), undefined, ORG, 'colleague')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(4), undefined, ORG, 'colleague')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(5), undefined, ORG, 'colleague')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('SSE-SEC-006: probing runs owned by OTHER orgs is a chargeable miss (counts against the budget)', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    // Runs exist but belong to a DIFFERENT org than the caller (cross-org probe).
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: OTHER_ORG }) });
+
+    const userId = 'cross-org-prober';
+    // Service returns the run's real (other) org; the controller would 403 on the
+    // mismatch. From the limiter's view each is a chargeable miss.
+    await expect(s.getRunOrg(runUuid(0), undefined, ORG, userId)).resolves.toBe(OTHER_ORG);
+    await expect(s.getRunOrg(runUuid(1), undefined, ORG, userId)).resolves.toBe(OTHER_ORG);
+    await expect(s.getRunOrg(runUuid(2), undefined, ORG, userId)).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('SSE-SEC-006: the miss budget resets after the window rolls; the error carries a Retry-After', async () => {
+    jest.useFakeTimers();
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '1';
+    process.env.SVC_RUN_OWNER_MISS_WINDOW_MS = '60000';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) });
+
+    const userId = 'u';
+    // First negative charges the single-slot budget.
+    await expect(s.getRunOrg(runUuid(0), undefined, ORG, userId)).resolves.toBeNull();
+    // Second distinct negative in the same window → rate-limited with a bounded
+    // Retry-After (<= window seconds).
+    await s.getRunOrg(runUuid(1), undefined, ORG, userId).then(
+      () => {
+        throw new Error('expected RunOwnershipRateLimitedError');
+      },
+      (err: unknown) => {
+        expect(err).toBeInstanceOf(RunOwnershipRateLimitedError);
+        const rl = err as RunOwnershipRateLimitedError;
+        expect(rl.retryAfterSeconds).toBeGreaterThan(0);
+        expect(rl.retryAfterSeconds).toBeLessThanOrEqual(60);
+      },
+    );
+
+    // Advance past the window → the budget resets and a new miss is allowed again.
+    jest.advanceTimersByTime(61_000);
+    await expect(s.getRunOrg(runUuid(2), undefined, ORG, userId)).resolves.toBeNull();
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+    delete process.env.SVC_RUN_OWNER_MISS_WINDOW_MS;
+  });
+
+  it('SSE-GW-7: positive cache hits bypass the limiter entirely (no fetch, no charge)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '1'; // only 1 miss allowed
     const strictService = new RunOwnershipService(logger as unknown as KFLogger);
     fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
 
-    const orgId = 'org-cached-1111-1111-1111-111111111111';
-    // First call: cache miss → fetch allowed (1st miss).
-    const first = await strictService.getRunOrg(RUN, undefined, orgId);
+    // First call: cache miss → fetch (positive → not charged).
+    const first = await strictService.getRunOrg(RUN, undefined, ORG, 'u');
     expect(first).toBe(ORG);
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     // Second call for same UUID: cache HIT → limiter not checked, no fetch.
-    const second = await strictService.getRunOrg(RUN, undefined, orgId);
+    const second = await strictService.getRunOrg(RUN, undefined, ORG, 'u');
     expect(second).toBe(ORG);
     expect(fetchMock).toHaveBeenCalledTimes(1); // still 1
 
@@ -327,15 +416,16 @@ describe('RunOwnershipService', () => {
         }),
     );
 
-    // Three concurrent viewers of the SAME run. Without coalescing the 2nd/3rd
-    // each charge the limiter and get rate-limited to null; with coalescing the
-    // single fetch is charged once and all three receive the org.
-    const ps = [s.getRunOrg(RUN, undefined, ORG), s.getRunOrg(RUN, undefined, ORG), s.getRunOrg(RUN, undefined, ORG)];
+    // Three concurrent viewers of the SAME run, resolving to a chargeable miss
+    // (404). Without coalescing the 2nd/3rd would each charge the limiter and,
+    // with a 1-slot budget, get rate-limited; with coalescing the single fetch is
+    // charged once and all three receive the same null result (no throw).
+    const ps = [s.getRunOrg(RUN, undefined, ORG, 'u'), s.getRunOrg(RUN, undefined, ORG, 'u'), s.getRunOrg(RUN, undefined, ORG, 'u')];
     await Promise.resolve();
-    resolveFetch({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    resolveFetch({ ok: false, status: 404, json: () => Promise.resolve({}) });
     const results = await Promise.all(ps);
 
-    expect(results).toEqual([ORG, ORG, ORG]);
+    expect(results).toEqual([null, null, null]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     delete process.env.SVC_RUN_OWNER_MAX_MISSES;
