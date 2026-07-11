@@ -115,7 +115,11 @@ describe('SseFanoutController', () => {
     it('maps a RunOwnershipRateLimitedError to a 429 with a Retry-After header (not a 403)', async () => {
       const req = makeReq(flowReadForOrgA);
       ownership.getRunOrg.mockRejectedValueOnce(new RunOwnershipRateLimitedError(30_000));
-      const res429 = { setHeader: jest.fn() } as unknown as Response;
+      // Keep a separately-typed reference to the mock (rather than asserting on
+      // res429.setHeader directly) — property access typed through Response
+      // carries an implicit `this`, which trips @typescript-eslint/unbound-method.
+      const setHeader = jest.fn();
+      const res429 = { setHeader } as unknown as Response;
 
       await controller.stream(orgA, runId, req, res429).then(
         () => {
@@ -127,7 +131,7 @@ describe('SseFanoutController', () => {
         },
       );
 
-      expect(res429.setHeader).toHaveBeenCalledWith('Retry-After', '30');
+      expect(setHeader).toHaveBeenCalledWith('Retry-After', '30');
       expect(fanout.subscribe).not.toHaveBeenCalled();
       // A rate-limited lookup must NOT collapse into the 403 ownership path.
       expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA, 'u1');
