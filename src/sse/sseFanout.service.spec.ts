@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { EventEmitter } from 'node:events';
 import type { Response } from 'express';
 import { KFLogger } from '@kineticflux/logger';
+import { KFLoggerMock } from '@kineticflux/logger/testing';
 import { SseFanoutService } from './sseFanout.service.js';
 import { OrgSlotAccountingService, type AdmitResult } from './orgSlotAccounting.service.js';
 import { SUBSCRIBER_REDIS } from '../redis/tokens.js';
@@ -103,29 +104,17 @@ function makeSlots(overrides?: Partial<MockSlots>): MockSlots {
   };
 }
 
-interface LoggerMock {
-  log: jest.Mock;
-  info: jest.Mock;
-  warn: jest.Mock;
-  error: jest.Mock;
-  debug: jest.Mock;
-}
-
-function makeLogger(): LoggerMock {
-  return { log: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
-}
-
 interface BuiltService {
   service: SseFanoutService;
   subscriber: MockRedis;
   slots: MockSlots;
-  logger: LoggerMock;
+  logger: KFLoggerMock;
 }
 
-async function buildService(overrides?: { subscriber?: MockRedis; slots?: MockSlots; logger?: LoggerMock }): Promise<BuiltService> {
+async function buildService(overrides?: { subscriber?: MockRedis; slots?: MockSlots; logger?: KFLoggerMock }): Promise<BuiltService> {
   const subscriber = overrides?.subscriber ?? makeRedis();
   const slots = overrides?.slots ?? makeSlots();
-  const logger = overrides?.logger ?? makeLogger();
+  const logger = overrides?.logger ?? new KFLoggerMock();
   const module: TestingModule = await Test.createTestingModule({
     providers: [SseFanoutService, { provide: SUBSCRIBER_REDIS, useValue: subscriber }, { provide: OrgSlotAccountingService, useValue: slots }, { provide: KFLogger, useValue: logger }],
   }).compile();
@@ -382,16 +371,19 @@ describe('SseFanoutService', () => {
     sub3.emit('message', 'kf:run:run-bad', JSON.stringify({ type: 'run-finished', runId: 'run-bad' }));
     await flush();
 
-    expect(logger.warn).toHaveBeenCalledWith(
-      'Unparseable SSE message (dispatcher)',
+    expect(logger.calls).toContainEqual(
       expect.objectContaining({
-        channel: 'kf:run:run-bad',
-        byteLength: 'not-json{'.length,
+        level: 'warn',
+        message: 'Unparseable SSE message (dispatcher)',
+        meta: expect.objectContaining({
+          channel: 'kf:run:run-bad',
+          byteLength: 'not-json{'.length,
+        }) as unknown,
       }),
     );
     // raw body never logged
-    const loggedArgs = logger.warn.mock.calls.flat();
-    expect(JSON.stringify(loggedArgs)).not.toContain('not-json{');
+    const warns = logger.calls.filter((c) => c.level === 'warn');
+    expect(JSON.stringify(warns)).not.toContain('not-json{');
   });
 
   // ── SSE-1: multi-viewer regression ───────────────────────────────────────────

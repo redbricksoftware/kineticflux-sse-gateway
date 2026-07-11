@@ -1,19 +1,12 @@
 import { createHash, createHmac } from 'node:crypto';
 import type { KFLogger } from '@kineticflux/logger';
+import { KFLoggerMock } from '@kineticflux/logger/testing';
 import { internalHmacCanonicalStringV2 } from '@kineticflux/shared-dto/network';
 import { RunOwnershipRateLimitedError, RunOwnershipService } from './runOwnership.service.js';
 
-/** Jest-mocked subset of KFLogger the service touches (warn/error). */
-interface LoggerMock {
-  log: jest.Mock;
-  info: jest.Mock;
-  warn: jest.Mock;
-  error: jest.Mock;
-  debug: jest.Mock;
-}
-
-function makeLogger(): LoggerMock {
-  return { log: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
+/** Recorded calls at a given level (KFLoggerMock records instead of jest.fn stubs). */
+function callsAt(logger: KFLoggerMock, level: string) {
+  return logger.calls.filter((c) => c.level === level);
 }
 
 /** Minimal Response shape the service reads off a fetch result. */
@@ -35,12 +28,12 @@ const BASE = 'https://svc.internal:3000';
 const runUuid = (i: number): string => `${i.toString().padStart(8, '0')}-0000-0000-0000-000000000000`;
 
 describe('RunOwnershipService', () => {
-  let logger: LoggerMock;
+  let logger: KFLoggerMock;
   let service: RunOwnershipService;
   let fetchMock: FetchMock;
 
   beforeEach(() => {
-    logger = makeLogger();
+    logger = new KFLoggerMock();
     process.env.SVC_INTERNAL_URL = BASE;
     process.env.SVC_INTERNAL_TOKEN = TOKEN;
     fetchMock = jest.fn() as FetchMock;
@@ -103,7 +96,7 @@ describe('RunOwnershipService', () => {
   it('fails closed (null) on a network/fetch error', async () => {
     fetchMock.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     await expect(service.getRunOrg(RUN)).resolves.toBeNull();
-    expect(logger.warn).toHaveBeenCalled();
+    expect(callsAt(logger, 'warn').length).toBeGreaterThan(0);
   });
 
   it('fails closed (null) when the body has no string organizationId', async () => {
@@ -116,7 +109,7 @@ describe('RunOwnershipService', () => {
     delete process.env.SVC_INTERNAL_TOKEN;
     await expect(service.getRunOrg(RUN)).resolves.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(logger.error).toHaveBeenCalled();
+    expect(callsAt(logger, 'error').length).toBeGreaterThan(0);
   });
 
   it('aborts the request after the configured timeout', async () => {
@@ -204,7 +197,7 @@ describe('RunOwnershipService', () => {
 
     await expect(pathService.getRunOrg(RUN)).resolves.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('path component'), expect.objectContaining({ baseUrl: 'https://svc.internal:3000/api' }));
+    expect(callsAt(logger, 'error')).toContainEqual(expect.objectContaining({ message: expect.stringContaining('path component') as string, meta: expect.objectContaining({ baseUrl: 'https://svc.internal:3000/api' }) as unknown }));
   });
 
   it('OWN-2: fails closed (null, no fetch, no throw) when SVC_INTERNAL_URL is not a parseable URL', async () => {
@@ -214,7 +207,7 @@ describe('RunOwnershipService', () => {
     // Must resolve to null (fail-closed) — not reject — so the controller returns 403, not 500.
     await expect(badService.getRunOrg(RUN)).resolves.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('not a valid URL'), expect.objectContaining({ baseUrl: 'not a url' }));
+    expect(callsAt(logger, 'error')).toContainEqual(expect.objectContaining({ message: expect.stringContaining('not a valid URL') as string, meta: expect.objectContaining({ baseUrl: 'not a url' }) as unknown }));
   });
 
   // ── OWN-3: correlation id forwarding ─────────────────────────────────────
@@ -241,15 +234,15 @@ describe('RunOwnershipService', () => {
   it('OWN-4/SEC-2: logs a specific warn message on 401 (clock skew / token mismatch)', async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 401, json: () => Promise.resolve({}) });
     await expect(service.getRunOrg(RUN)).resolves.toBeNull();
-    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('clock skew'), expect.objectContaining({ status: 401 }));
+    expect(callsAt(logger, 'warn')).toContainEqual(expect.objectContaining({ message: expect.stringContaining('clock skew') as string, meta: expect.objectContaining({ status: 401 }) as unknown }));
     // Must NOT log the generic non-2xx message for 401
-    expect(logger.warn).not.toHaveBeenCalledWith('Run-ownership check returned non-2xx', expect.anything());
+    expect(callsAt(logger, 'warn')).not.toContainEqual(expect.objectContaining({ message: 'Run-ownership check returned non-2xx' }));
   });
 
   it('OWN-4: logs generic non-2xx warn for non-401 errors (e.g. 500)', async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
     await expect(service.getRunOrg(RUN)).resolves.toBeNull();
-    expect(logger.warn).toHaveBeenCalledWith('Run-ownership check returned non-2xx', expect.objectContaining({ status: 500 }));
+    expect(callsAt(logger, 'warn')).toContainEqual(expect.objectContaining({ message: 'Run-ownership check returned non-2xx', meta: expect.objectContaining({ status: 500 }) as unknown }));
   });
 
   // ── SSE-GW-7 / SSE-SEC-006 / SSE-BUG-006 / SSE-ARCH-007: miss-rate limiter ──
@@ -274,7 +267,7 @@ describe('RunOwnershipService', () => {
     // and does NOT fetch svc again.
     await expect(limitedService.getRunOrg(runUuid(5), undefined, orgId, userId)).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
     expect(fetchMock).toHaveBeenCalledTimes(5);
-    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('miss-rate limit reached'), expect.objectContaining({ orgId, userId }));
+    expect(callsAt(logger, 'warn')).toContainEqual(expect.objectContaining({ message: expect.stringContaining('miss-rate limit reached') as string, meta: expect.objectContaining({ orgId, userId }) as unknown }));
 
     delete process.env.SVC_RUN_OWNER_MAX_MISSES;
     delete process.env.SVC_RUN_OWNER_MISS_WINDOW_MS;

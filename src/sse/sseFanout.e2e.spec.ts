@@ -7,6 +7,7 @@ import type { Response } from 'express';
 import request from 'supertest';
 import { PermissionENUM } from '@kineticflux/shared-dto/enums/permission.enum';
 import { KFLogger } from '@kineticflux/logger';
+import { KFLoggerMock } from '@kineticflux/logger/testing';
 import { SseFanoutController } from './sseFanout.controller.js';
 import { SseAuthGuard } from '../auth/auth.guard.js';
 import { TokenValidatorService } from '../auth/tokenValidator.service.js';
@@ -52,7 +53,7 @@ describe('SseFanoutController (HTTP e2e — guard + pipe + RBAC + ownership)', (
         return Promise.resolve();
       }),
     };
-    const mockLogger = { log: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn(), verbose: jest.fn(), fatal: jest.fn(), setLogLevels: jest.fn() };
+    const mockLogger = new KFLoggerMock();
 
     const moduleRef: TestingModule = await Test.createTestingModule({
       imports: [JwtModule.register(buildJwtModuleOptions('production', TEST_SECRET))],

@@ -1,24 +1,12 @@
 import { ForbiddenException, HttpStatus, ServiceUnavailableException, InternalServerErrorException } from '@nestjs/common';
 import type { ArgumentsHost } from '@nestjs/common';
-import { KFLogger } from '@kineticflux/logger';
+import type { KFLogger } from '@kineticflux/logger';
+import { KFLoggerMock } from '@kineticflux/logger/testing';
 import { GlobalExceptionFilter } from './httpException.filter.js';
 
-/** Typed mock for KFLogger. */
-type LoggerMock = {
-  [K in keyof KFLogger]: KFLogger[K] extends (...args: unknown[]) => unknown ? jest.Mock : KFLogger[K];
-};
-
-function makeLoggerMock(): LoggerMock {
-  return {
-    log: jest.fn(),
-    info: jest.fn(),
-    warn: jest.fn(),
-    error: jest.fn(),
-    debug: jest.fn(),
-    verbose: jest.fn(),
-    fatal: jest.fn(),
-    setLogLevels: jest.fn(),
-  } as unknown as LoggerMock;
+/** Recorded calls at a given level (KFLoggerMock records instead of jest.fn stubs). */
+function callsAt(logger: KFLoggerMock, level: string) {
+  return logger.calls.filter((c) => c.level === level);
 }
 
 interface MockResponse {
@@ -48,11 +36,11 @@ function makeHost(res: MockResponse): ArgumentsHost {
 }
 
 describe('GlobalExceptionFilter', () => {
-  let logger: LoggerMock;
+  let logger: KFLoggerMock;
   let filter: GlobalExceptionFilter;
 
   beforeEach(() => {
-    logger = makeLoggerMock();
+    logger = new KFLoggerMock();
     filter = new GlobalExceptionFilter(logger as unknown as KFLogger);
   });
 
@@ -64,7 +52,7 @@ describe('GlobalExceptionFilter', () => {
 
     expect(res.status).toHaveBeenCalledWith(HttpStatus.FORBIDDEN);
     expect(res.json).toHaveBeenCalledWith({ statusCode: HttpStatus.FORBIDDEN, message: 'Forbidden' });
-    expect(logger.error).not.toHaveBeenCalled();
+    expect(callsAt(logger, 'error')).toHaveLength(0);
   });
 
   it('returns 500 with generic message for an unknown Error and calls logger.error exactly once', () => {
@@ -76,8 +64,8 @@ describe('GlobalExceptionFilter', () => {
 
     expect(res.status).toHaveBeenCalledWith(HttpStatus.INTERNAL_SERVER_ERROR);
     expect(res.json).toHaveBeenCalledWith({ statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'Internal Server Error' });
-    expect(logger.error).toHaveBeenCalledTimes(1);
-    expect(logger.error).toHaveBeenCalledWith('Unhandled error', { err: boom });
+    expect(callsAt(logger, 'error')).toHaveLength(1);
+    expect(callsAt(logger, 'error')[0]).toMatchObject({ message: 'Unhandled error', meta: { err: boom } });
   });
 
   // SSE-XUX-001: a deliberate 5xx HttpException (e.g. /ready 503 'redis
@@ -91,8 +79,8 @@ describe('GlobalExceptionFilter', () => {
 
     expect(res.status).toHaveBeenCalledWith(HttpStatus.SERVICE_UNAVAILABLE);
     expect(res.json).toHaveBeenCalledWith({ statusCode: HttpStatus.SERVICE_UNAVAILABLE, message: 'redis unavailable' });
-    expect(logger.error).not.toHaveBeenCalled();
-    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(callsAt(logger, 'error')).toHaveLength(0);
+    expect(callsAt(logger, 'warn')).toHaveLength(1);
   });
 
   it('logs a 500 InternalServerErrorException HttpException at WARN and passes its message through (SSE-XUX-001)', () => {
@@ -104,8 +92,8 @@ describe('GlobalExceptionFilter', () => {
     expect(res.status).toHaveBeenCalledWith(HttpStatus.INTERNAL_SERVER_ERROR);
     expect(res.json).toHaveBeenCalledWith({ statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'explicit downstream failure' });
     // A deliberate HttpException is not an unhandled crash — WARN, never ERROR.
-    expect(logger.error).not.toHaveBeenCalled();
-    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(callsAt(logger, 'error')).toHaveLength(0);
+    expect(callsAt(logger, 'warn')).toHaveLength(1);
   });
 
   it('still logs a raw non-HttpException 5xx at ERROR with the generic body (SSE-XUX-001 regression guard)', () => {
@@ -116,8 +104,8 @@ describe('GlobalExceptionFilter', () => {
     filter.catch(boom, host);
 
     expect(res.json).toHaveBeenCalledWith({ statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'Internal Server Error' });
-    expect(logger.error).toHaveBeenCalledTimes(1);
-    expect(logger.warn).not.toHaveBeenCalled();
+    expect(callsAt(logger, 'error')).toHaveLength(1);
+    expect(callsAt(logger, 'warn')).toHaveLength(0);
   });
 
   it('does not write to a response that has already sent headers', () => {

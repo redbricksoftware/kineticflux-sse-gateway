@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { Redis } from 'ioredis';
 import type { Response } from 'express';
 import type { KFLogger } from '@kineticflux/logger';
+import { KFLoggerMock } from '@kineticflux/logger/testing';
 import { SseFanoutService } from './sseFanout.service.js';
 import { OrgSlotAccountingService } from './orgSlotAccounting.service.js';
 import { buildRedisOptions } from '../redis/redisClients.provider.js';
@@ -53,7 +54,7 @@ function makeRes(): MinimalRes {
   return obj;
 }
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-const noopLogger = { log: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() } as unknown as KFLogger;
+const noopLogger = new KFLoggerMock() as unknown as KFLogger;
 
 describeIfRedis('SseFanoutService ⇄ real Redis pub/sub (SSE-TEST-008)', () => {
   const url = process.env.REDIS_URL ?? 'redis://localhost:6379';

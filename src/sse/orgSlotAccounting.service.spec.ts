@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { KFLogger } from '@kineticflux/logger';
+import { KFLoggerMock } from '@kineticflux/logger/testing';
 import { OrgSlotAccountingService } from './orgSlotAccounting.service.js';
 import { COMMAND_REDIS } from '../redis/tokens.js';
 
@@ -83,21 +84,9 @@ function makeCommandRedis(): MockCommandRedis {
   return obj;
 }
 
-interface LoggerMock {
-  log: jest.Mock;
-  info: jest.Mock;
-  warn: jest.Mock;
-  error: jest.Mock;
-  debug: jest.Mock;
-}
-
-function makeLogger(): LoggerMock {
-  return { log: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
-}
-
-async function buildService(overrides?: { command?: MockCommandRedis; logger?: LoggerMock }): Promise<{ service: OrgSlotAccountingService; command: MockCommandRedis; logger: LoggerMock }> {
+async function buildService(overrides?: { command?: MockCommandRedis; logger?: KFLoggerMock }): Promise<{ service: OrgSlotAccountingService; command: MockCommandRedis; logger: KFLoggerMock }> {
   const command = overrides?.command ?? makeCommandRedis();
-  const logger = overrides?.logger ?? makeLogger();
+  const logger = overrides?.logger ?? new KFLoggerMock();
   const module: TestingModule = await Test.createTestingModule({
     providers: [OrgSlotAccountingService, { provide: COMMAND_REDIS, useValue: command }, { provide: KFLogger, useValue: logger }],
   }).compile();
@@ -214,12 +203,12 @@ describe('OrgSlotAccountingService (SSE-PERF-001: crash-recoverable per-org slot
       };
       return pipeline;
     });
-    const logger = makeLogger();
+    const logger = new KFLoggerMock();
     const { service } = await buildService({ command, logger });
 
     const result = await service.admit('org-a', 'conn-1');
     expect(result).toEqual({ admitted: true, count: -1 });
-    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('admission'), expect.objectContaining({ orgId: 'org-a' }));
+    expect(logger.calls).toContainEqual(expect.objectContaining({ level: 'warn', message: expect.stringContaining('admission') as string, meta: expect.objectContaining({ orgId: 'org-a' }) as unknown }));
   });
 
   it('a release following a fail-open admission is a safe no-op and never drives the count negative (SSE-TEST-006)', async () => {
@@ -256,12 +245,12 @@ describe('OrgSlotAccountingService (SSE-PERF-001: crash-recoverable per-org slot
     command.multi.mockImplementationOnce(() => {
       throw new Error('redis down');
     });
-    const logger = makeLogger();
+    const logger = new KFLoggerMock();
     const { service } = await buildService({ command, logger });
 
     const result = await service.admit('org-a', 'conn-1');
     expect(result).toEqual({ admitted: true, count: -1 });
-    expect(logger.warn).toHaveBeenCalled();
+    expect(logger.calls.some((c) => c.level === 'warn')).toBe(true);
   });
 
   it('touch never throws when Redis fails; logs a WARN instead', async () => {
@@ -269,10 +258,10 @@ describe('OrgSlotAccountingService (SSE-PERF-001: crash-recoverable per-org slot
     command.multi.mockImplementationOnce(() => {
       throw new Error('redis down');
     });
-    const logger = makeLogger();
+    const logger = new KFLoggerMock();
     const { service } = await buildService({ command, logger });
 
     await expect(service.touch('org-a', 'conn-1')).resolves.toBeUndefined();
-    expect(logger.warn).toHaveBeenCalled();
+    expect(logger.calls.some((c) => c.level === 'warn')).toBe(true);
   });
 });
