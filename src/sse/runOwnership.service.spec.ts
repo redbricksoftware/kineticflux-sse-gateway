@@ -504,24 +504,80 @@ describe('RunOwnershipService', () => {
     delete process.env.SVC_RUN_OWNER_MISS_WINDOW_MS;
   });
 
-  it('SSE-SEC-004: clears missCounters when still at the hard cap after the sweep', async () => {
+  // FIX-ROUND-1 (review): clear()-at-cap was a rate-limiter bypass — missCounters
+  // is a SECURITY control (anti-probing throttle), not a perf cache like `cache`,
+  // so a mass reset at cap let any single actor's flood-to-cap wipe every OTHER
+  // (org,user)'s in-progress budget, including identities already at their cap.
+  // Fixed to evict exactly the single oldest entry per over-cap insert.
+  it('SSE-SEC-004: evicts only the single oldest entry when still at the hard cap after the sweep — surviving entries keep their spent budget (not a mass clear)', async () => {
     process.env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE = '3';
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '1'; // tiny budget so a surviving entry's spent state is directly observable
     const s = new RunOwnershipService(logger as unknown as KFLogger);
     fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) }); // chargeable miss
 
-    // Fill to the cap with 3 distinct, unexpired (org,user) miss-counter entries.
-    for (let i = 0; i < 3; i++) {
-      await s.getRunOrg(runUuid(i), undefined, ORG, `user-${i}`);
-    }
+    // Fill to the cap with 3 distinct (org,user) entries, insertion order
+    // user-0 (oldest) → user-1 → user-2 (newest). Each spends its 1-miss budget.
+    await expect(s.getRunOrg(runUuid(0), undefined, ORG, 'user-0')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(1), undefined, ORG, 'user-1')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(2), undefined, ORG, 'user-2')).resolves.toBeNull();
     expect(s.missCounterEntryCount).toBe(3);
 
-    // A 4th distinct prober: sweep finds nothing expired, so the map is still at
-    // cap → cleared entirely (cold map preferred over unbounded growth), then the
-    // 4th entry is stored.
-    await s.getRunOrg(runUuid(3), undefined, ORG, 'user-3');
-    expect(s.missCounterEntryCount).toBe(1);
+    // A 4th distinct identity at cap: sweep finds nothing expired, so exactly the
+    // OLDEST entry (user-0) is evicted to make room — the map stays AT cap, never
+    // collapses to 1 (which would indicate a mass clear()).
+    await expect(s.getRunOrg(runUuid(3), undefined, ORG, 'user-3')).resolves.toBeNull();
+    expect(s.missCounterEntryCount).toBe(3);
+
+    // user-1 and user-2 SURVIVED that insert: their spent 1-miss budget must
+    // still be intact, so their VERY NEXT lookup is rate-limited. These are pure
+    // gate checks (rate-limited calls never reach chargeMiss), so asserting them
+    // here does not itself disturb the map. A vulnerable clear()-at-cap
+    // implementation would have reset both and these calls would incorrectly
+    // resolve instead of throwing.
+    await expect(s.getRunOrg(runUuid(5), undefined, ORG, 'user-1')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+    await expect(s.getRunOrg(runUuid(6), undefined, ORG, 'user-2')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+
+    // user-0 was evicted: a fresh identity again, not rate-limited.
+    await expect(s.getRunOrg(runUuid(4), undefined, ORG, 'user-0')).resolves.toBeNull();
 
     delete process.env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE;
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  // Adversarial regression: a flood of NEW distinct identities must never wipe
+  // more than one other entry per insert. Contrast with the pre-fix clear(),
+  // which would have zeroed the victim on the attacker's VERY FIRST flood miss
+  // regardless of the victim's position in the map.
+  it('SSE-SEC-004 adversarial: a single attacker miss evicts at most one other entry — never a mass reset of every (org,user) budget', async () => {
+    process.env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE = '2';
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '1';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) });
+
+    // Fill the (tiny, for a tight test) cap: decoy first (will be oldest), then
+    // the victim — both spend their 1-miss budget.
+    await expect(s.getRunOrg(runUuid(0), undefined, ORG, 'decoy')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(1), undefined, ORG, 'victim')).resolves.toBeNull();
+    expect(s.missCounterEntryCount).toBe(2);
+
+    // Attacker floods ONE new distinct identity, forcing an over-cap insert.
+    // This must evict EXACTLY the single oldest entry (decoy) — never a mass
+    // clear() that would also wipe the victim.
+    await expect(s.getRunOrg(runUuid(2), undefined, ORG, 'attacker-0')).resolves.toBeNull();
+    expect(s.missCounterEntryCount).toBe(2); // still at cap — not cleared to 1
+
+    // The victim's spent budget MUST still be intact after the attacker's
+    // single flood miss.
+    await expect(s.getRunOrg(runUuid(3), undefined, ORG, 'victim')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+
+    // Sustained flooding eventually evicts the victim once it becomes the
+    // oldest entry — the accepted, bounded cost of a single-eviction policy
+    // (one identity's budget per over-cap insert, not everyone's at once).
+    await expect(s.getRunOrg(runUuid(4), undefined, ORG, 'attacker-1')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(5), undefined, ORG, 'victim')).resolves.toBeNull(); // fresh again, not rate-limited
+
+    delete process.env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE;
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
   });
 
   // ── SEC-3: HMAC wire-format contract test ─────────────────────────────────

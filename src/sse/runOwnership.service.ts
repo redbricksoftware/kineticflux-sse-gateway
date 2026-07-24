@@ -173,8 +173,18 @@ export class RunOwnershipService {
    * SSE-SEC-004: same-key window rollover resets the entry in place, but that
    * left cross-key growth unbounded — a distinct (orgId,userId) counter, once
    * created, was never removed. Before inserting a NEW/reset counter, sweep
-   * other entries whose window has fully elapsed and, if still at the hard cap
-   * after the sweep, clear() — mirroring storeCache's eviction pattern below.
+   * other entries whose window has fully elapsed.
+   *
+   * FIX-ROUND-1: at the hard cap after the sweep, evict exactly the SINGLE
+   * OLDEST entry (Map iteration order == insertion order for keys never
+   * re-.set() while still live — true here, since a live entry is only ever
+   * mutated in place via `entry.count += 1` above) rather than clear()ing the
+   * whole map. Unlike `cache`/storeCache (a perf cache, safe to mass-evict),
+   * `missCounters` IS the security control — a clear() at cap let any single
+   * actor's flood-to-cap wipe every OTHER (org,user)'s in-progress throttle
+   * budget process-wide, including identities already sitting at their miss
+   * cap (a rate-limiter bypass). Evicting one entry per over-cap insert
+   * disturbs at most one other identity's budget per attacker miss.
    */
   private chargeMiss(key: string): void {
     const now = Date.now();
@@ -190,9 +200,11 @@ export class RunOwnershipService {
         this.missCounters.delete(k);
       }
     }
-    // Hard cap: if still at max after the sweep, clear entirely.
+    // Hard cap: if still at max after the sweep, evict only the single oldest
+    // entry — never a mass clear() (see FIX-ROUND-1 note above).
     if (this.missCounters.size >= this.missCounterMaxSize) {
-      this.missCounters.clear();
+      const oldestKey = this.missCounters.keys().next().value;
+      if (oldestKey !== undefined) this.missCounters.delete(oldestKey);
     }
     this.missCounters.set(key, { count: 1, windowStart: now });
   }
