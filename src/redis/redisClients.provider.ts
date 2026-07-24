@@ -1,6 +1,7 @@
 import { type Provider, type OnModuleDestroy } from '@nestjs/common';
 import { Redis, type RedisOptions } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
+import { parseNumericEnv } from '../bootValidation.js';
 import { SUBSCRIBER_REDIS, COMMAND_REDIS } from './tokens.js';
 
 /** ioredis client roles. */
@@ -23,15 +24,19 @@ export type RedisRole = 'subscriber' | 'command';
  * The SUBSCRIBER client keeps `maxRetriesPerRequest: null` and no commandTimeout:
  * SUBSCRIBE is long-lived and must survive extended reconnects so ioredis can
  * auto-resubscribe the channel set (SSE-GW-14).
+ *
+ * SSE_REDIS_COMMAND_TIMEOUT_MS is read via the shared `parseNumericEnv` helper
+ * (class-expansion of SSE-SEC-005) so a typo'd value fails boot via
+ * `validateBootEnv` rather than silently falling back to the default — this
+ * function previously re-implemented the same finite/positive fallback inline.
  */
 export function buildRedisOptions(role: RedisRole): RedisOptions {
   if (role === 'subscriber') {
     return { maxRetriesPerRequest: null, lazyConnect: false };
   }
-  const commandTimeoutMs = Number(process.env.SSE_REDIS_COMMAND_TIMEOUT_MS);
   return {
     maxRetriesPerRequest: 3,
-    commandTimeout: Number.isFinite(commandTimeoutMs) && commandTimeoutMs > 0 ? commandTimeoutMs : 5000,
+    commandTimeout: parseNumericEnv('SSE_REDIS_COMMAND_TIMEOUT_MS', 5000),
     lazyConnect: false,
   };
 }

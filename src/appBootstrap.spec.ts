@@ -66,4 +66,49 @@ describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
       }),
     ).not.toThrow();
   });
+
+  // SSE-SEC-005: SVC_RUN_OWNER_CACHE_MAX_SIZE was read via parseNumericEnv at
+  // runtime but was absent from the boot-validation list, so a typo'd value
+  // silently fell back to the default instead of failing boot.
+  it('throws on a bad SVC_RUN_OWNER_CACHE_MAX_SIZE even when the required vars are present (SSE-SEC-005)', () => {
+    expect(() =>
+      validateBootEnv({
+        NODE_ENV: 'production',
+        SVC_INTERNAL_URL: 'https://svc.internal:3000',
+        SVC_INTERNAL_TOKEN: 'tok',
+        JWT_ACCESS_SECRET: 'a'.repeat(48),
+        SVC_RUN_OWNER_CACHE_MAX_SIZE: 'not-a-number',
+      }),
+    ).toThrow(/SVC_RUN_OWNER_CACHE_MAX_SIZE/);
+  });
+
+  // SSE-SEC-004 class-expansion: the missCounters hard cap gets the same
+  // env-overridable, boot-validated treatment as the cache hard cap.
+  it('throws on a bad SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE even when the required vars are present (SSE-SEC-004)', () => {
+    expect(() =>
+      validateBootEnv({
+        NODE_ENV: 'production',
+        SVC_INTERNAL_URL: 'https://svc.internal:3000',
+        SVC_INTERNAL_TOKEN: 'tok',
+        JWT_ACCESS_SECRET: 'a'.repeat(48),
+        SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE: 'not-a-number',
+      }),
+    ).toThrow(/SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE/);
+  });
+
+  // Class-expansion: SSE_REDIS_COMMAND_TIMEOUT_MS (redisClients.provider.ts) was
+  // the one other numeric tuning env using a silent-fallback `Number(...)` +
+  // isFinite/positive check with no boot validation and no docs — same gap class
+  // as SSE-SEC-005.
+  it('throws on a bad SSE_REDIS_COMMAND_TIMEOUT_MS even when the required vars are present (class-expansion of SSE-SEC-005)', () => {
+    expect(() =>
+      validateBootEnv({
+        NODE_ENV: 'production',
+        SVC_INTERNAL_URL: 'https://svc.internal:3000',
+        SVC_INTERNAL_TOKEN: 'tok',
+        JWT_ACCESS_SECRET: 'a'.repeat(48),
+        SSE_REDIS_COMMAND_TIMEOUT_MS: 'not-a-number',
+      }),
+    ).toThrow(/SSE_REDIS_COMMAND_TIMEOUT_MS/);
+  });
 });

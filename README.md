@@ -32,6 +32,7 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `SVC_INTERNAL_TOKEN` | yes | — | Bearer + HMAC key for `/internal/runs/:id/owner` |
 | `CORS_ALLOWED_ORIGINS` | yes | — | Comma-separated strict origin allowlist (no `*`) |
 | `STREAM_REDIS_URL` / `REDIS_URL` | no | `redis://localhost:6379` | Redis pub/sub source (`STREAM_REDIS_URL` preferred; falls back to `REDIS_URL`) |
+| `SSE_REDIS_COMMAND_TIMEOUT_MS` | no | `5000` | Hard per-command deadline for the COMMAND Redis client once a command is in flight (SSE-PERF-004) |
 | `SSE_GATEWAY_PORT` | no | `3003` | Listen port |
 | `SSE_PER_ORG_LIMIT` | no | `50` | Max concurrent SSE streams per org |
 | `SSE_HEARTBEAT_MS` | no | `15000` | SSE comment heartbeat interval (ms) |
@@ -39,8 +40,10 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `SVC_INTERNAL_TIMEOUT_MS` | no | `5000` | Run-ownership fetch timeout (ms) |
 | `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (not-found/error) ownership cache TTL (ms) |
+| `SVC_RUN_OWNER_CACHE_MAX_SIZE` | no | `10000` | Hard cap on the run→org ownership cache (sweep-expired-then-clear eviction, `storeCache`) |
 | `SVC_RUN_OWNER_MAX_MISSES` | no | `20` | Per-org cap on ownership cache-misses per window before getRunOrg short-circuits to 403 (miss-rate limiter) |
 | `SVC_RUN_OWNER_MISS_WINDOW_MS` | no | `60000` | Fixed window (ms, anchored at first miss) for the per-org `SVC_RUN_OWNER_MAX_MISSES` counter |
+| `SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE` | no | `10000` | Hard cap on the per-(org,user) miss-rate-limiter counter map (same sweep-then-clear eviction as the cache, SSE-SEC-004) |
 | `NODE_ENV` | — | — | `development` relaxes JWT/URL/CORS validation + enables dev secret default |
 
 See `.env.example` for local-dev placeholder values.

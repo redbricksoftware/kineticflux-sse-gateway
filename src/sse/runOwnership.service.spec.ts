@@ -477,6 +477,53 @@ describe('RunOwnershipService', () => {
     delete process.env.SVC_RUN_OWNER_CACHE_MAX_SIZE;
   });
 
+  // ── SSE-SEC-004: missCounters cross-key eviction (sweep + hard-cap) ───────
+  // Unlike `cache` (storeCache: sweep expired + hard-cap clear), `missCounters`
+  // previously only ever .get/.set — a key was reset in place on same-key window
+  // rollover but distinct (orgId,userId) keys were never removed, so the map grew
+  // one entry per distinct prober forever. chargeMiss now mirrors storeCache.
+  it('SSE-SEC-004: sweeps expired miss-counter entries on insert so missCounters does not grow unbounded', async () => {
+    jest.useFakeTimers();
+    process.env.SVC_RUN_OWNER_MISS_WINDOW_MS = '60000';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) }); // chargeable miss
+
+    // First distinct (org,user) charges a miss-counter entry.
+    await expect(s.getRunOrg(runUuid(0), undefined, ORG, 'user-a')).resolves.toBeNull();
+    expect(s.missCounterEntryCount).toBe(1);
+
+    // Advance past the miss window so user-a's counter entry is now expired.
+    jest.advanceTimersByTime(61_000);
+
+    // A second distinct (org,user) charges a NEW counter — inserting it must
+    // sweep the expired user-a entry (delete it), not just leave it dangling, so
+    // the map size stays bounded.
+    await expect(s.getRunOrg(runUuid(1), undefined, ORG, 'user-b')).resolves.toBeNull();
+    expect(s.missCounterEntryCount).toBe(1); // only user-b remains; user-a was swept
+
+    delete process.env.SVC_RUN_OWNER_MISS_WINDOW_MS;
+  });
+
+  it('SSE-SEC-004: clears missCounters when still at the hard cap after the sweep', async () => {
+    process.env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE = '3';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) }); // chargeable miss
+
+    // Fill to the cap with 3 distinct, unexpired (org,user) miss-counter entries.
+    for (let i = 0; i < 3; i++) {
+      await s.getRunOrg(runUuid(i), undefined, ORG, `user-${i}`);
+    }
+    expect(s.missCounterEntryCount).toBe(3);
+
+    // A 4th distinct prober: sweep finds nothing expired, so the map is still at
+    // cap → cleared entirely (cold map preferred over unbounded growth), then the
+    // 4th entry is stored.
+    await s.getRunOrg(runUuid(3), undefined, ORG, 'user-3');
+    expect(s.missCounterEntryCount).toBe(1);
+
+    delete process.env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE;
+  });
+
   // ── SEC-3: HMAC wire-format contract test ─────────────────────────────────
   //
   // The shared-helper extraction already SHIPPED: the service builds its signature

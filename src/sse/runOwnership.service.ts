@@ -105,8 +105,13 @@ export class RunOwnershipService {
   // it to a Redis INCR+EXPIRE would unify the two scopes).
   private readonly maxMissesPerWindow = parseNumericEnv('SVC_RUN_OWNER_MAX_MISSES', 20);
   private readonly missWindowMs = parseNumericEnv('SVC_RUN_OWNER_MISS_WINDOW_MS', 60_000);
-  /** `${orgId}\n${userId}` → { count, windowStart }. Pruned lazily on the same key. */
+  /** `${orgId}\n${userId}` → { count, windowStart }. Same-key resets happen in
+   * place on window rollover; cross-key eviction is handled by chargeMiss's
+   * sweep + hard-cap (SSE-SEC-004), mirroring storeCache below. */
   private readonly missCounters = new Map<string, MissCounter>();
+  /** Cap to bound missCounters memory in long-running gateway processes.
+   * Env-overridable (SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE), mirroring cacheMaxSize. */
+  private readonly missCounterMaxSize = parseNumericEnv('SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE', 10_000);
 
   /** In-memory TTL cache: flowRunId → { org, expiresAt }. */
   private readonly cache = new Map<string, CacheEntry>();
@@ -128,6 +133,11 @@ export class RunOwnershipService {
   /** Current number of cached ownership entries (memory-bounding observability). */
   get cacheEntryCount(): number {
     return this.cache.size;
+  }
+
+  /** Current number of miss-counter entries (memory-bounding observability, SSE-SEC-004). */
+  get missCounterEntryCount(): number {
+    return this.missCounters.size;
   }
 
   /**
@@ -159,15 +169,32 @@ export class RunOwnershipService {
    * SSE-GW-7: charge one chargeable miss against the per-(org,user) budget. Called
    * ONLY after a fetch that failed to resolve to the caller's own org (unknown
    * run, error, or a cross-org run) — never for a legitimate own-org resolution.
+   *
+   * SSE-SEC-004: same-key window rollover resets the entry in place, but that
+   * left cross-key growth unbounded — a distinct (orgId,userId) counter, once
+   * created, was never removed. Before inserting a NEW/reset counter, sweep
+   * other entries whose window has fully elapsed and, if still at the hard cap
+   * after the sweep, clear() — mirroring storeCache's eviction pattern below.
    */
   private chargeMiss(key: string): void {
     const now = Date.now();
     const entry = this.missCounters.get(key);
-    if (!entry || now - entry.windowStart >= this.missWindowMs) {
-      this.missCounters.set(key, { count: 1, windowStart: now });
+    if (entry && now - entry.windowStart < this.missWindowMs) {
+      entry.count += 1;
       return;
     }
-    entry.count += 1;
+    // About to insert a new (or window-rolled) counter — sweep expired entries
+    // first to bound cross-key growth.
+    for (const [k, e] of this.missCounters) {
+      if (now - e.windowStart >= this.missWindowMs) {
+        this.missCounters.delete(k);
+      }
+    }
+    // Hard cap: if still at max after the sweep, clear entirely.
+    if (this.missCounters.size >= this.missCounterMaxSize) {
+      this.missCounters.clear();
+    }
+    this.missCounters.set(key, { count: 1, windowStart: now });
   }
 
   /**
