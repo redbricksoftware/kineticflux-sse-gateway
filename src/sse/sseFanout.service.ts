@@ -49,6 +49,11 @@ export class SseFanoutService implements OnModuleInit {
   /** channel -> set of per-connection entries. Exactly one Redis SUBSCRIBE per channel. */
   private readonly channels = new Map<string, Set<ConnEntry>>();
 
+  /** Channels with a CONFIRMED live Redis SUBSCRIBE. cleanup() only UNSUBSCRIBEs a
+   *  channel present here, so a never-subscribed (failed/hung/piggyback) channel
+   *  never issues an UNSUBSCRIBE against a possibly-wedged subscriber. */
+  private readonly subscribedChannels = new Set<string>();
+
   constructor(
     @Inject(SUBSCRIBER_REDIS) private readonly subscriber: Redis,
     private readonly slots: OrgSlotAccountingService,
@@ -218,28 +223,44 @@ export class SseFanoutService implements OnModuleInit {
       if (idleTimer) clearTimeout(idleTimer);
       const set = this.channels.get(channel);
       set?.delete(entry);
+      const isLast = !!set && set.size === 0;
+      // SSE-1: the channel map entry is removed once the last writer leaves.
+      if (isLast) this.channels.delete(channel);
       // Never reject: cleanup is fired via `void cleanup()` (close/finish/idle/error),
       // so a Redis hiccup must not surface as an unhandled rejection that crashes the process.
+      // End the socket and release the org slot FIRST. Neither depends on the Redis
+      // SUBSCRIBER, so a wedged/closing subscriber must not pin the socket or leak
+      // the slot (SSE-BUG-002 part 1). res.end() re-enters this handler via 'close';
+      // the `cleaned` guard above makes that a no-op.
+      if (!res.writableEnded) res.end();
       // SSE-PERF-006: the UNSUBSCRIBE and the per-org slot release are INDEPENDENT
       // resources and must not share a try — if unsubscribe rejects (subscriber
       // connection closing/reconnecting), the release must still run, or the org's
       // slot is leaked. Each gets its own try/catch.
-      if (set && set.size === 0) {
-        // SSE-1: only UNSUBSCRIBE when the last writer leaves
-        this.channels.delete(channel);
+      try {
+        await this.slots.release(orgId, connId);
+      } catch (err) {
+        this.logger.error('SSE slot release failed', { channel, err });
+      }
+      // UNSUBSCRIBE last, best-effort, and ONLY for a channel we actually subscribed
+      // (the subscribedChannels gate keeps a never-subscribed channel — a
+      // failed/hung/piggyback first-writer — from issuing an UNSUBSCRIBE against a
+      // possibly-wedged subscriber, SSE-BUG-002 part 1).
+      if (isLast && this.subscribedChannels.delete(channel)) {
         try {
           await this.subscriber.unsubscribe(channel);
         } catch (err) {
           this.logger.error('SSE unsubscribe failed', { channel, err });
         }
       }
-      try {
-        await this.slots.release(orgId, connId);
-      } catch (err) {
-        this.logger.error('SSE slot release failed', { channel, err });
-      }
-      if (!res.writableEnded) res.end();
     };
+
+    // SSE-BUG-002(1): arm the idle reaper BEFORE the subscribe await so a hung
+    // first-writer SUBSCRIBE (offline queue, retryless subscriber) is still reaped
+    // and its slot reclaimed, instead of being held until the client disconnects.
+    // resetIdleTimer() clears any prior timer first, so re-arming after a
+    // successful subscribe (below) is idempotent.
+    resetIdleTimer();
 
     // Register writer; SUBSCRIBE only for the FIRST writer on this channel.
     let set = this.channels.get(channel);
@@ -282,6 +303,21 @@ export class SseFanoutService implements OnModuleInit {
         for (const e of orphaned) e.fail();
         return;
       }
+      // SSE-BUG-002(1): subscribe SUCCEEDED. If the connection was reaped/closed
+      // while it was pending, its cleanup() already ran (subscribedChannels did
+      // NOT yet hold this channel, so cleanup skipped the UNSUBSCRIBE). Undo the
+      // now-orphaned subscription here so a live Redis SUBSCRIBE with no writers
+      // is not left dangling, and the map stays clean for a fresh re-elect.
+      if (cleaned) {
+        this.channels.delete(channel);
+        try {
+          await this.subscriber.unsubscribe(channel);
+        } catch (err) {
+          this.logger.error('SSE late-unsubscribe of an orphaned channel failed', { channel, err });
+        }
+        return;
+      }
+      this.subscribedChannels.add(channel);
     } else {
       set.add(entry);
     }

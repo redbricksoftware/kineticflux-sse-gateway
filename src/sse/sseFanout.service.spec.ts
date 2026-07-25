@@ -647,6 +647,34 @@ describe('SseFanoutService', () => {
     expect(resB._written.some((f) => f.includes('vertex-started'))).toBe(true);
   });
 
+  // ── SSE-BUG-002(1): a subscribe that resolves AFTER teardown is undone ────────
+  it('SSE-BUG-002(1): a SUBSCRIBE that resolves after the client disconnected is undone (UNSUBSCRIBE + no orphan channel)', async () => {
+    let resolveSubscribe!: () => void;
+    redis.subscribe.mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveSubscribe = r;
+        }),
+    );
+    const res = makeRes();
+    const p = service.subscribe('run-late', 'org-abc', asResponse(res));
+    await Promise.resolve(); // reach the pending subscribe
+
+    res.emit('close'); // client gone → cleanup runs; channel not subscribed yet → no UNSUBSCRIBE here
+    await flush();
+    expect(redis.unsubscribe).not.toHaveBeenCalled();
+
+    resolveSubscribe(); // subscribe finally succeeds AFTER cleanup
+    await p;
+    await flush();
+
+    expect(redis.unsubscribe).toHaveBeenCalledWith('kf:run:run-late'); // late subscribe undone
+    redis.subscribe.mockResolvedValueOnce(undefined);
+    void service.subscribe('run-late', 'org-abc', asResponse(makeRes()));
+    await flush();
+    expect(redis.subscribe).toHaveBeenCalledTimes(2); // map is clean → fresh SUBSCRIBE
+  });
+
   // ── SSE-BUG-003: disconnect during the admit() await is observed ─────────────
   describe('disconnect during the slot-admission await (SSE-BUG-003)', () => {
     it('releases the admitted slot and does NOT subscribe/flush headers when the client disconnected during admit()', async () => {
@@ -769,6 +797,51 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     jest.useRealTimers();
     delete process.env.SSE_HEARTBEAT_MS;
     delete process.env.SSE_IDLE_TIMEOUT_MS;
+  });
+
+  // ── SSE-BUG-002(1): a hung/wedged subscriber must never pin a socket or leak a slot ──
+  it('SSE-BUG-002(1): a first-writer SUBSCRIBE that never resolves is idle-reaped and its slot released', async () => {
+    process.env.SSE_IDLE_TIMEOUT_MS = '600000';
+    const { service, subscriber, slots } = await buildService();
+    subscriber.subscribe.mockImplementationOnce(
+      () =>
+        new Promise<void>(() => {
+          /* never resolves */
+        }),
+    );
+    const res = makeRes();
+    void service.subscribe('run-hang', 'org-abc', asResponse(res));
+    await Promise.resolve(); // reach the pending subscribe
+
+    jest.advanceTimersByTime(599000);
+    expect(res.end).not.toHaveBeenCalled();
+
+    jest.advanceTimersByTime(2000); // cross the idle window
+    await flush();
+    expect(res.end).toHaveBeenCalled();
+    expect(slots.release).toHaveBeenCalledWith('org-abc', connIdFromCall(slots));
+    expect(subscriber.unsubscribe).not.toHaveBeenCalled(); // never subscribed → no UNSUBSCRIBE on the wedged client
+  });
+
+  it('SSE-BUG-002(1): a wedged UNSUBSCRIBE during cleanup does not block the socket end or the slot release', async () => {
+    process.env.SSE_IDLE_TIMEOUT_MS = '600000';
+    const { service, subscriber, slots } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-wedge', 'org-abc', asResponse(res));
+    await flush();
+    const connId = connIdFromCall(slots);
+    subscriber.unsubscribe.mockImplementationOnce(
+      () =>
+        new Promise<void>(() => {
+          /* wedged */
+        }),
+    );
+
+    res.emit('close');
+    await flush();
+
+    expect(res.end).toHaveBeenCalled();
+    expect(slots.release).toHaveBeenCalledWith('org-abc', connId);
   });
 
   it('writes a periodic SSE comment heartbeat frame and touches the slot accounting on the heartbeat interval', async () => {
