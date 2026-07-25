@@ -315,12 +315,19 @@ export class SseFanoutService implements OnModuleInit {
         for (const e of orphaned) e.fail();
         return;
       }
-      // SSE-BUG-002(1): subscribe SUCCEEDED. If the connection was reaped/closed
-      // while it was pending, its cleanup() already ran (subscribedChannels did
-      // NOT yet hold this channel, so cleanup skipped the UNSUBSCRIBE). Undo the
-      // now-orphaned subscription here so a live Redis SUBSCRIBE with no writers
-      // is not left dangling, and the map stays clean for a fresh re-elect.
-      if (cleaned) {
+      // SSE-BUG-002(1): subscribe SUCCEEDED. Decide on whether ANY writer is still
+      // live on the channel — NOT merely on this connection's `cleaned` flag: a
+      // co-viewer may have piggybacked onto this pending subscribe, in which case
+      // this first-writer's cleanup() removed only its OWN entry and left the
+      // channel (and the piggybacker) in place. Gating the undo on `cleaned` alone
+      // would tear that live co-viewer's channel down and orphan it.
+      const liveSet = this.channels.get(channel);
+      if (!liveSet || liveSet.size === 0) {
+        // Fully orphaned: this first-writer was reaped/closed while the subscribe
+        // was pending and no one piggybacked (its cleanup() ran before
+        // subscribedChannels held the channel, so it skipped the UNSUBSCRIBE).
+        // Undo the now-orphaned Redis SUBSCRIBE and keep the map clean for a fresh
+        // re-elect.
         this.channels.delete(channel);
         try {
           await this.subscriber.unsubscribe(channel);
@@ -329,6 +336,11 @@ export class SseFanoutService implements OnModuleInit {
         }
         return;
       }
+      // At least one writer (this one and/or a piggybacker) is live — record the
+      // confirmed subscription so cleanup() UNSUBSCRIBEs when the LAST writer leaves.
+      // (If THIS connection was cleaned but a piggybacker kept the channel alive,
+      // the `if (cleaned) return` guard below skips arming this dead connection's
+      // heartbeat while leaving the live piggybacker's stream intact.)
       this.subscribedChannels.add(channel);
     } else {
       set.add(entry);

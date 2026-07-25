@@ -675,6 +675,57 @@ describe('SseFanoutService', () => {
     expect(redis.subscribe).toHaveBeenCalledTimes(2); // map is clean → fresh SUBSCRIBE
   });
 
+  // The late-resolve undo must be gated on the channel actually being orphaned, NOT
+  // merely on THIS connection having cleaned up: a co-viewer may have piggybacked
+  // onto the pending subscribe. Tearing the channel down on `cleaned` alone would
+  // orphan that live piggybacker (event-dead until its idle reaper).
+  it('SSE-BUG-002(1): a first-writer that closes during a pending SUBSCRIBE does NOT orphan a co-viewer that piggybacked (late-resolve keeps the live channel)', async () => {
+    let resolveSubscribe!: () => void;
+    redis.subscribe.mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveSubscribe = r;
+        }),
+    );
+
+    const resA = makeRes();
+    const resB = makeRes();
+
+    // A becomes the first writer and suspends at `await subscriber.subscribe`.
+    const pA = service.subscribe('run-pig', 'org-abc', asResponse(resA));
+    await Promise.resolve(); // reach the pending subscribe
+
+    // B piggybacks onto A's pending subscribe (else-branch, no own subscribe).
+    void service.subscribe('run-pig', 'org-abc', asResponse(resB));
+    await flush();
+    expect(redis.subscribe).toHaveBeenCalledTimes(1);
+
+    // A disconnects while the subscribe is still pending → A's cleanup runs, but B
+    // stays live on the channel (not the last writer, so no UNSUBSCRIBE).
+    resA.emit('close');
+    await flush();
+    expect(resB.end).not.toHaveBeenCalled();
+    expect(redis.unsubscribe).not.toHaveBeenCalled();
+
+    // The subscribe finally resolves AFTER A closed. Because B is still live, the
+    // channel must stay subscribed (no UNSUBSCRIBE, no map deletion) — B keeps its stream.
+    resolveSubscribe();
+    await pA;
+    await flush();
+    expect(redis.unsubscribe).not.toHaveBeenCalled();
+    expect(resB.end).not.toHaveBeenCalled();
+
+    // A run event on the channel still reaches B (proves the SUBSCRIBE is live for B).
+    redis.emit('message', runEventsChannel('run-pig'), JSON.stringify({ type: 'vertex-started', runId: 'run-pig' }));
+    await flush();
+    expect(resB._written.some((f) => f.includes('vertex-started'))).toBe(true);
+
+    // When B finally leaves, THEN the channel unsubscribes (the subscription was tracked).
+    resB.emit('close');
+    await flush();
+    expect(redis.unsubscribe).toHaveBeenCalledWith('kf:run:run-pig');
+  });
+
   // ── SSE-BUG-003: disconnect during the admit() await is observed ─────────────
   describe('disconnect during the slot-admission await (SSE-BUG-003)', () => {
     it('releases the admitted slot and does NOT subscribe/flush headers when the client disconnected during admit()', async () => {
