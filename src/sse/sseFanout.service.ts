@@ -91,7 +91,15 @@ export class SseFanoutService implements OnModuleInit {
       const msgRunId = typeof parsed.runId === 'string' ? parsed.runId : '';
 
       const pf: ParsedFrame = { msgRunId, safeType, frame, isFinished };
-      for (const entry of set) entry.write(ch, pf);
+      for (const entry of set) {
+        try {
+          entry.write(ch, pf);
+        } catch (err) {
+          // SSE-BUG-002(3): one connection's writer must never abort fan-out to
+          // the rest (nor throw out of this shared 'message' handler).
+          this.logger.error('SSE writer threw during dispatch', { channel: ch, err });
+        }
+      }
     });
   }
 

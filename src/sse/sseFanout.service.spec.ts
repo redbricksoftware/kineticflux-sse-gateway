@@ -626,6 +626,27 @@ describe('SseFanoutService', () => {
     expect(redis.unsubscribe).not.toHaveBeenCalled();
   });
 
+  // ── SSE-BUG-002(3): a throwing writer must not abort fan-out for the rest ─────
+  it('SSE-BUG-002(3): a writer that throws during dispatch does not abort delivery to other writers or throw out of the handler', async () => {
+    const resA = makeRes();
+    const resB = makeRes();
+    void service.subscribe('run-throw', 'org-abc', asResponse(resA));
+    await flush();
+    void service.subscribe('run-throw', 'org-abc', asResponse(resB)); // same channel, added after A
+    await flush();
+
+    // A's next write throws synchronously (a pathological socket).
+    resA.write.mockImplementationOnce(() => {
+      throw new Error('socket exploded');
+    });
+
+    expect(() => redis.emit('message', runEventsChannel('run-throw'), JSON.stringify({ type: 'vertex-started', runId: 'run-throw' }))).not.toThrow();
+    await flush();
+
+    // B (dispatched after the throwing A) still received the frame.
+    expect(resB._written.some((f) => f.includes('vertex-started'))).toBe(true);
+  });
+
   // ── SSE-BUG-003: disconnect during the admit() await is observed ─────────────
   describe('disconnect during the slot-admission await (SSE-BUG-003)', () => {
     it('releases the admitted slot and does NOT subscribe/flush headers when the client disconnected during admit()', async () => {
