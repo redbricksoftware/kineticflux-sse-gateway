@@ -25,7 +25,13 @@ interface ParsedFrame {
   isFinished: boolean;
 }
 
-type Writer = (ch: string, pf: ParsedFrame) => void;
+type WriteFn = (ch: string, pf: ParsedFrame) => void;
+interface ConnEntry {
+  /** Deliver a dispatched frame to this connection. */
+  write: WriteFn;
+  /** Tear down THIS connection (idempotent — routes to its own cleanup()). */
+  fail: () => void;
+}
 
 @Injectable()
 export class SseFanoutService implements OnModuleInit {
@@ -40,8 +46,8 @@ export class SseFanoutService implements OnModuleInit {
   private readonly heartbeatMs = parseNumericEnv('SSE_HEARTBEAT_MS', 15_000);
   private readonly idleTimeoutMs = parseNumericEnv('SSE_IDLE_TIMEOUT_MS', 10 * 60 * 1000);
 
-  /** channel -> set of per-connection writers. Exactly one Redis SUBSCRIBE per channel. */
-  private readonly channels = new Map<string, Set<Writer>>();
+  /** channel -> set of per-connection entries. Exactly one Redis SUBSCRIBE per channel. */
+  private readonly channels = new Map<string, Set<ConnEntry>>();
 
   constructor(
     @Inject(SUBSCRIBER_REDIS) private readonly subscriber: Redis,
@@ -85,7 +91,7 @@ export class SseFanoutService implements OnModuleInit {
       const msgRunId = typeof parsed.runId === 'string' ? parsed.runId : '';
 
       const pf: ParsedFrame = { msgRunId, safeType, frame, isFinished };
-      for (const writer of set) writer(ch, pf);
+      for (const entry of set) entry.write(ch, pf);
     });
   }
 
@@ -176,7 +182,7 @@ export class SseFanoutService implements OnModuleInit {
       }
     };
 
-    const writer: Writer = (ch, pf) => {
+    const writer: WriteFn = (ch, pf) => {
       if (ch !== channel) return; // defensive; dispatcher already keys by channel
       if (pf.msgRunId !== runId) return; // defense-in-depth: runId guard (channels already isolate)
       resetIdleTimer(); // a real run event keeps the connection alive
@@ -191,13 +197,19 @@ export class SseFanoutService implements OnModuleInit {
       if (pf.isFinished) void cleanup();
     };
 
+    // SSE-BUG-001: the per-connection registry entry — its `write` fans a frame to
+    // this connection, its `fail` routes to this connection's OWN idempotent
+    // cleanup() so a peer (e.g. the first-writer whose SUBSCRIBE failed) can tear
+    // down every writer that piggybacked onto a channel that never subscribed.
+    const entry: ConnEntry = { write: writer, fail: () => void cleanup() };
+
     const cleanup = async (): Promise<void> => {
       if (cleaned) return;
       cleaned = true;
       if (hb.timer) clearInterval(hb.timer);
       if (idleTimer) clearTimeout(idleTimer);
       const set = this.channels.get(channel);
-      set?.delete(writer);
+      set?.delete(entry);
       // Never reject: cleanup is fired via `void cleanup()` (close/finish/idle/error),
       // so a Redis hiccup must not surface as an unhandled rejection that crashes the process.
       // SSE-PERF-006: the UNSUBSCRIBE and the per-org slot release are INDEPENDENT
@@ -224,9 +236,9 @@ export class SseFanoutService implements OnModuleInit {
     // Register writer; SUBSCRIBE only for the FIRST writer on this channel.
     let set = this.channels.get(channel);
     if (!set) {
-      set = new Set<Writer>();
+      set = new Set<ConnEntry>();
       this.channels.set(channel, set);
-      set.add(writer);
+      set.add(entry);
       try {
         await this.subscriber.subscribe(channel);
       } catch (err) {
@@ -243,14 +255,27 @@ export class SseFanoutService implements OnModuleInit {
         if (cleaned) return;
         cleaned = true;
         this.logger.error('SSE subscribe failed', { channel, err });
-        set.delete(writer);
-        if (set.size === 0) this.channels.delete(channel);
+        // Remove OUR entry, snapshot any writers that piggybacked during the
+        // pending subscribe, then delete the channel from the registry NOW
+        // (before the release await) so no late joiner attaches to a set whose
+        // Redis SUBSCRIBE just failed.
+        set.delete(entry);
+        const orphaned = [...set];
+        this.channels.delete(channel);
+        // Roll back OUR slot; `cleaned` is already true so the res.end() 'close'
+        // below no-ops.
         await this.slots.release(orgId, connId).catch(() => undefined);
         if (!res.writableEnded) res.end();
+        // SSE-BUG-001: fail-fast every piggybacked writer so its EventSource
+        // reconnects and re-elects a fresh first-writer/SUBSCRIBE. Each fail()
+        // runs that connection's own idempotent cleanup(); the channel is
+        // already removed from the map, so those cleanups skip the
+        // (never-succeeded) UNSUBSCRIBE and only release + end.
+        for (const e of orphaned) e.fail();
         return;
       }
     } else {
-      set.add(writer);
+      set.add(entry);
     }
 
     // sse-gateway-02-F1 / sse-gateway-01-F1: Guard heartbeat + idle-timer setup

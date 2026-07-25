@@ -579,6 +579,53 @@ describe('SseFanoutService', () => {
     });
   });
 
+  // ── SSE-BUG-001: fail-fast piggybacked writers on first-writer SUBSCRIBE reject ──
+  it('SSE-BUG-001: fail-fasts writers that piggybacked during a first-writer SUBSCRIBE that then rejects', async () => {
+    let rejectSubscribe!: (e: Error) => void;
+    redis.subscribe.mockImplementationOnce(
+      () =>
+        new Promise<void>((_res, rej) => {
+          rejectSubscribe = rej;
+        }),
+    );
+
+    const resA = makeRes();
+    const resB = makeRes();
+
+    // A becomes the first writer and suspends at `await subscriber.subscribe`.
+    const pA = service.subscribe('run-ff', 'org-abc', asResponse(resA));
+    await Promise.resolve(); // A passes admit(), registers writerA, reaches the pending subscribe
+
+    // B arrives during A's pending subscribe → piggybacks (else-branch), no own subscribe.
+    void service.subscribe('run-ff', 'org-abc', asResponse(resB));
+    await flush(); // B passes admit(), registers, arms its heartbeat/idle → fully live
+
+    expect(redis.subscribe).toHaveBeenCalledTimes(1); // one SUBSCRIBE (B reused the channel)
+
+    rejectSubscribe(new Error('redis down')); // A's subscribe rejects (Redis blip)
+    await pA;
+    await flush();
+
+    // BOTH connections are torn down (fail-fast), not just A.
+    expect(resA.end).toHaveBeenCalled();
+    expect(resB.end).toHaveBeenCalled();
+
+    // Both slots released exactly once each — no leak, no double-release.
+    const connA = connIdFromCall(slots, 0);
+    const connB = connIdFromCall(slots, 1);
+    expect(slots.release).toHaveBeenCalledWith('org-abc', connA);
+    expect(slots.release).toHaveBeenCalledWith('org-abc', connB);
+    expect(slots.release).toHaveBeenCalledTimes(2);
+
+    // No orphan channel: a fresh subscribe issues a brand-new SUBSCRIBE, and the
+    // never-subscribed channel was never UNSUBSCRIBE'd.
+    redis.subscribe.mockResolvedValueOnce(undefined);
+    void service.subscribe('run-ff', 'org-abc', asResponse(makeRes()));
+    await flush();
+    expect(redis.subscribe).toHaveBeenCalledTimes(2);
+    expect(redis.unsubscribe).not.toHaveBeenCalled();
+  });
+
   // ── SSE-BUG-003: disconnect during the admit() await is observed ─────────────
   describe('disconnect during the slot-admission await (SSE-BUG-003)', () => {
     it('releases the admitted slot and does NOT subscribe/flush headers when the client disconnected during admit()', async () => {
