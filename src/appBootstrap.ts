@@ -19,6 +19,9 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env): void {
   validateNumericEnv('SSE_PER_ORG_LIMIT', env.SSE_PER_ORG_LIMIT, 50);
   validateNumericEnv('SSE_HEARTBEAT_MS', env.SSE_HEARTBEAT_MS, 15_000);
   validateNumericEnv('SSE_IDLE_TIMEOUT_MS', env.SSE_IDLE_TIMEOUT_MS, 600_000);
+  // SSE-SEC-001 Part A: absolute SSE session cap (bounds revoked-token staleness).
+  // MUST be <= the access-token TTL; a typo fails boot like the sibling tuning envs.
+  validateNumericEnv('SSE_MAX_SESSION_MS', env.SSE_MAX_SESSION_MS, 15 * 60 * 1000);
   validateNumericEnv('SVC_INTERNAL_TIMEOUT_MS', env.SVC_INTERNAL_TIMEOUT_MS, 5000);
   validateNumericEnv('SVC_RUN_OWNER_CACHE_TTL_MS', env.SVC_RUN_OWNER_CACHE_TTL_MS, 5 * 60 * 1000);
   validateNumericEnv('SVC_RUN_OWNER_NEG_CACHE_TTL_MS', env.SVC_RUN_OWNER_NEG_CACHE_TTL_MS, 5000);

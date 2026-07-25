@@ -45,6 +45,13 @@ export class SseFanoutService implements OnModuleInit {
   // org's cap in the meantime (see OrgSlotAccountingService, SSE-PERF-001).
   private readonly heartbeatMs = parseNumericEnv('SSE_HEARTBEAT_MS', 15_000);
   private readonly idleTimeoutMs = parseNumericEnv('SSE_IDLE_TIMEOUT_MS', 10 * 60 * 1000);
+  // SSE-SEC-001 Part A: an ABSOLUTE per-session ceiling (never reset by activity).
+  // At the cap the stream closes and the browser EventSource reconnects, re-running
+  // the full auth + run-ownership guard with a fresh token — bounding how long a
+  // revoked/expired principal can keep a live stream. MUST be <= the access-token
+  // TTL (JWT_ACCESS_EXPIRES_IN) for that re-auth guarantee to hold; default aligns
+  // to the ~15-min access-token TTL.
+  private readonly maxSessionMs = parseNumericEnv('SSE_MAX_SESSION_MS', 15 * 60 * 1000);
 
   /** channel -> set of per-connection entries. Exactly one Redis SUBSCRIBE per channel. */
   private readonly channels = new Map<string, Set<ConnEntry>>();
@@ -155,6 +162,10 @@ export class SseFanoutService implements OnModuleInit {
     let backedUp = false;
     // Boxed so the cleanup closure can reference the interval handle before setInterval is called.
     const hb: { timer?: ReturnType<typeof setInterval> } = {};
+    // SSE-SEC-001-A: absolute-session-cap handle, boxed for the same reason as hb —
+    // the cleanup closure (defined below, but callable on the fast path BEFORE the
+    // cap is armed) must be able to read/clear it while it is still undefined.
+    const session: { timer?: ReturnType<typeof setTimeout> } = {};
 
     // SSE-GW-1: Register close/error handlers HERE — before any await — so a client
     // that disconnects during `await subscriber.subscribe(channel)` still triggers
@@ -221,6 +232,7 @@ export class SseFanoutService implements OnModuleInit {
       cleaned = true;
       if (hb.timer) clearInterval(hb.timer);
       if (idleTimer) clearTimeout(idleTimer);
+      if (session.timer) clearTimeout(session.timer); // SSE-SEC-001-A: clear the absolute cap
       const set = this.channels.get(channel);
       set?.delete(entry);
       const isLast = !!set && set.size === 0;
@@ -342,5 +354,14 @@ export class SseFanoutService implements OnModuleInit {
       void this.slots.touch(orgId, connId);
     }, this.heartbeatMs);
     resetIdleTimer();
+
+    // SSE-SEC-001 Part A: absolute one-shot cap — NOT reset by writes/heartbeats,
+    // unlike the idle timer. A continuously-active stream that never idles still
+    // closes here, forcing the EventSource to reconnect through the full auth +
+    // ownership guard (bounding revoked/expired-principal staleness to one window).
+    session.timer = setTimeout(() => {
+      this.logger.warn('SSE connection reached the absolute session cap; closing for re-auth', { channel });
+      void cleanup();
+    }, this.maxSessionMs);
   }
 }

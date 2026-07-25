@@ -37,6 +37,7 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `SSE_PER_ORG_LIMIT` | no | `50` | Max concurrent SSE streams per org |
 | `SSE_HEARTBEAT_MS` | no | `15000` | SSE comment heartbeat interval (ms) |
 | `SSE_IDLE_TIMEOUT_MS` | no | `600000` | Idle-connection reaper timeout (ms) |
+| `SSE_MAX_SESSION_MS` | no | `900000` | Absolute per-connection SSE session ceiling (ms); forces a reconnect + fresh auth even on a continuously-active stream. **Set ≤ the access-token TTL** (`JWT_ACCESS_EXPIRES_IN`, svc default 15 min) — a larger value would let a revoked token outlive one token lifetime on a live stream, defeating the re-auth bound (SSE-SEC-001 Part A) |
 | `SVC_INTERNAL_TIMEOUT_MS` | no | `5000` | Run-ownership fetch timeout (ms) |
 | `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (not-found/error) ownership cache TTL (ms) |

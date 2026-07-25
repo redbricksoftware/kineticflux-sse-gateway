@@ -797,6 +797,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     jest.useRealTimers();
     delete process.env.SSE_HEARTBEAT_MS;
     delete process.env.SSE_IDLE_TIMEOUT_MS;
+    delete process.env.SSE_MAX_SESSION_MS;
   });
 
   // ── SSE-BUG-002(1): a hung/wedged subscriber must never pin a socket or leak a slot ──
@@ -842,6 +843,30 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
 
     expect(res.end).toHaveBeenCalled();
     expect(slots.release).toHaveBeenCalledWith('org-abc', connId);
+  });
+
+  // ── SSE-SEC-001 Part A: absolute session cap wins over idle-timer resets ──────
+  it('SSE-SEC-001-A: reaps a continuously-active stream at the absolute session cap even though the idle timer keeps resetting', async () => {
+    process.env.SSE_MAX_SESSION_MS = '900000'; // 15 min
+    process.env.SSE_IDLE_TIMEOUT_MS = '600000'; // 10 min
+    const { service, subscriber, slots } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-cap', 'org-abc', asResponse(res));
+    const connId = connIdFromCall(slots);
+
+    // Keep the stream "active": a run event every 5 min resets the idle timer, so
+    // the 10-min idle reaper never fires.
+    jest.advanceTimersByTime(300000);
+    subscriber.emit('message', 'kf:run:run-cap', JSON.stringify({ type: 'vertex-started', runId: 'run-cap' }));
+    jest.advanceTimersByTime(300000);
+    subscriber.emit('message', 'kf:run:run-cap', JSON.stringify({ type: 'vertex-started', runId: 'run-cap' }));
+    expect(res.end).not.toHaveBeenCalled(); // 10 min elapsed, idle kept resetting → still open
+
+    jest.advanceTimersByTime(300000); // cross the absolute 15-min cap
+    await flush();
+    expect(res.end).toHaveBeenCalled();
+    expect(slots.release).toHaveBeenCalledWith('org-abc', connId);
+    expect(subscriber.unsubscribe).toHaveBeenCalledWith('kf:run:run-cap');
   });
 
   it('writes a periodic SSE comment heartbeat frame and touches the slot accounting on the heartbeat interval', async () => {
