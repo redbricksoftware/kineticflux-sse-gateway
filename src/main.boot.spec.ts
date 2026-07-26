@@ -51,12 +51,37 @@ describe('validateJwtAccessSecret (SEC-1: aligns with svc JWT_ACCESS_SECRET)', (
     expect(() => validateJwtAccessSecret('s3cret', 'production')).toThrow(/at least 32 chars/i);
     expect(() => validateJwtAccessSecret('a'.repeat(31), 'staging')).toThrow(/at least 32 chars/i);
   });
-  it('only requires presence (not the quality bar) for non-production-like non-dev envs', () => {
-    // e.g. NODE_ENV=test or undefined: presence is enforced, but the
-    // known-bad/min-length bar is NOT — matching svc's isProductionLike gating.
+  it('only requires presence (not the quality bar) for an explicit test env', () => {
+    // NODE_ENV=test is on isProductionLike's allowlist of recognized non-production
+    // envs: presence is enforced, but the known-bad/min-length bar is NOT — matching
+    // svc's isProductionLike gating. Passing `undefined` here does NOT exercise an
+    // unset env: both this function and isProductionLike default the parameter to
+    // process.env.NODE_ENV, which jest sets to 'test'. See the fail-closed case below.
     expect(() => validateJwtAccessSecret('dev-access-secret', 'test')).not.toThrow();
     expect(() => validateJwtAccessSecret('short', undefined)).not.toThrow();
     expect(() => validateJwtAccessSecret(undefined, 'test')).toThrow(/JWT_ACCESS_SECRET/);
+  });
+
+  // R5 (shared-dto >=0.0.261): isProductionLike is an ALLOWLIST — only a normalized
+  // 'development'/'test' is non-production. Unset, empty, and every typo now enforce
+  // the quality bar instead of skipping it, so an env-var mistake can only ever ADD
+  // the check. Pins that direction at the gateway's one call site.
+  it('enforces the quality bar for an unset/empty/typo NODE_ENV (fail-closed)', () => {
+    expect(() => validateJwtAccessSecret('short', '')).toThrow(/at least 32 chars/i);
+    expect(() => validateJwtAccessSecret('dev-access-secret', 'prodution')).toThrow(/insecure default/i);
+    expect(() => validateJwtAccessSecret('dev-access-secret', 'dev')).toThrow(/insecure default/i);
+
+    // A genuinely absent NODE_ENV — the default parameter re-reads process.env, so
+    // the variable must actually be deleted rather than passed as undefined.
+    const saved = process.env.NODE_ENV;
+    try {
+      delete process.env.NODE_ENV;
+      expect(() => validateJwtAccessSecret('short')).toThrow(/at least 32 chars/i);
+    } finally {
+      // Assigning undefined to process.env stringifies it to 'undefined'; re-delete instead.
+      if (saved === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = saved;
+    }
   });
 });
 

@@ -52,6 +52,12 @@ export function validateSvcInternalUrl(rawUrl: string | undefined, nodeEnv = pro
  * verification key on its own (XC-jwt-cors-cookies-F4). The quality bar is gated on
  * isProductionLike() (NOT all-non-development) so test/CI runs may still use a short or
  * default secret, matching svc's gating exactly.
+ *
+ * R5 (shared-dto >=0.0.261): isProductionLike() is a fail-CLOSED allowlist — only a
+ * normalized 'development'/'test' skips the bar. Unset, empty, and typo'd values now
+ * enforce it, where they previously skipped it. `npm start` (the only entry point that
+ * leaves NODE_ENV unset; start:dev sets development, jest sets test) already required
+ * every other boot secret, so this only completes that posture.
  */
 export function validateJwtAccessSecret(secret: string | undefined, nodeEnv = process.env.NODE_ENV): void {
   if (nodeEnv === 'development') return;
