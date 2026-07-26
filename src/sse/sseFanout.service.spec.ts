@@ -71,17 +71,29 @@ interface MockRedis {
   emit: (event: string, ...args: unknown[]) => boolean;
   /** Test-only: inspect listener count for SSE-2 assertion. */
   listenerCount: (event: string) => number;
+  /** Test-only: does the SERVER still hold a SUBSCRIBE for this channel? Models the
+   * real server-side channel set, so a test can assert Redis-side subscription state
+   * independently of the service's own `subscribedChannels` bookkeeping. */
+  isSubscribed: (channel: string) => boolean;
 }
 
 function makeRedis(): MockRedis {
   const emitter = new EventEmitter();
   emitter.setMaxListeners(100); // avoid false MaxListeners warnings in tests
+  const live = new Set<string>();
   return {
-    subscribe: jest.fn().mockResolvedValue(undefined),
-    unsubscribe: jest.fn().mockResolvedValue(undefined),
+    subscribe: jest.fn((channel: string) => {
+      live.add(channel);
+      return Promise.resolve();
+    }),
+    unsubscribe: jest.fn((channel: string) => {
+      live.delete(channel);
+      return Promise.resolve();
+    }),
     on: (event: string, cb: (...args: unknown[]) => void) => emitter.on(event, cb),
     emit: (event: string, ...args: unknown[]) => emitter.emit(event, ...args),
     listenerCount: (event: string) => emitter.listenerCount(event),
+    isSubscribed: (channel: string) => live.has(channel),
   };
 }
 
@@ -724,6 +736,72 @@ describe('SseFanoutService', () => {
     resB.emit('close');
     await flush();
     expect(redis.unsubscribe).toHaveBeenCalledWith('kf:run:run-pig');
+  });
+
+  // cleanup() computes `isLast` SYNCHRONOUSLY but acts on it only AFTER awaiting the
+  // slot release (a real Redis ZREM round-trip). A fresh viewer that claims the same
+  // channel inside that window must NOT have its subscription torn down by the
+  // departing connection's stale snapshot.
+  it('SSE-BUG-002(1): a channel re-claimed by a fresh first-writer during the departing cleanup() release is NOT unsubscribed', async () => {
+    const channel = runEventsChannel('run-reclaim');
+
+    // The FIRST release (the departing viewer's cleanup) parks until we let it go;
+    // every later release resolves immediately.
+    let finishReleaseA!: () => void;
+    const deferredSlots = makeSlots({
+      release: jest
+        .fn<Promise<void>, [orgId: string, connId: string]>()
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              finishReleaseA = resolve;
+            }),
+        )
+        .mockResolvedValue(undefined),
+    });
+    const { service: svc, subscriber: sub } = await buildService({ slots: deferredSlots });
+
+    // A is the sole, fully-live viewer of the run.
+    const resA = makeRes();
+    await svc.subscribe('run-reclaim', 'org-abc', asResponse(resA));
+    await flush();
+    expect(sub.subscribe).toHaveBeenCalledTimes(1);
+    expect(sub.isSubscribed(channel)).toBe(true);
+
+    // A disconnects. cleanup() snapshots isLast=true, removes the channel from the
+    // map, then BLOCKS on the slot release — the window this test exercises.
+    resA.emit('close');
+    await flush();
+    expect(deferredSlots.release).toHaveBeenCalledTimes(1);
+    expect(sub.unsubscribe).not.toHaveBeenCalled(); // still parked on the release
+
+    // C arrives INSIDE that window. The map entry is already gone, so C is elected a
+    // fresh first-writer: it issues its own SUBSCRIBE and goes fully live.
+    const resC = makeRes();
+    void svc.subscribe('run-reclaim', 'org-abc', asResponse(resC));
+    await flush();
+    expect(sub.subscribe).toHaveBeenCalledTimes(2);
+    expect(resC.end).not.toHaveBeenCalled();
+
+    // A's release finally lands and its cleanup() resumes.
+    finishReleaseA();
+    await flush();
+
+    // A must not UNSUBSCRIBE the channel C just claimed.
+    expect(sub.unsubscribe).not.toHaveBeenCalled();
+    expect(sub.isSubscribed(channel)).toBe(true);
+
+    // C's stream is genuinely live, not merely heartbeating: a run event reaches it.
+    sub.emit('message', channel, JSON.stringify({ type: 'vertex-started', runId: 'run-reclaim' }));
+    await flush();
+    expect(resC._written.some((f) => f.includes('vertex-started'))).toBe(true);
+
+    // Bookkeeping survived intact: C's own departure still UNSUBSCRIBEs, exactly once.
+    resC.emit('close');
+    await flush();
+    expect(sub.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(sub.unsubscribe).toHaveBeenCalledWith(channel);
+    expect(sub.isSubscribed(channel)).toBe(false);
   });
 
   // ── SSE-BUG-003: disconnect during the admit() await is observed ─────────────

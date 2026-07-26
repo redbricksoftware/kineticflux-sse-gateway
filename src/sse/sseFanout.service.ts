@@ -258,7 +258,24 @@ export class SseFanoutService implements OnModuleInit {
       // (the subscribedChannels gate keeps a never-subscribed channel — a
       // failed/hung/piggyback first-writer — from issuing an UNSUBSCRIBE against a
       // possibly-wedged subscriber, SSE-BUG-002 part 1).
-      if (isLast && this.subscribedChannels.delete(channel)) {
+      //
+      // RACE (SSE-BUG-002 part 1 follow-up): `isLast` was computed synchronously at the
+      // top of cleanup(), but this decision runs AFTER the `await this.slots.release(...)`
+      // above — a real Redis ZREM round-trip that stretches to seconds whenever the
+      // command client is slow or reconnecting, which is exactly when clients reconnect
+      // en masse. The channel map entry was already deleted above, so inside that window
+      // a new viewer of the same run is elected a FRESH first-writer, SUBSCRIBEs, and
+      // goes fully live. Acting on the stale `isLast` snapshot would UNSUBSCRIBE that
+      // live stream out from under it, leaving it registered in `channels` with no Redis
+      // subscription: heartbeats but zero run events until the idle reap, and every
+      // later viewer piggybacks onto the same dead set. So re-validate against CURRENT
+      // state — UNSUBSCRIBE only while no writer holds the channel — rather than trusting
+      // the snapshot. (`isLast` remains the map-eviction decision above, where it is
+      // still fresh.) A viewer arriving after this check cannot be stranded: the map
+      // entry is gone, so it is elected a first-writer and issues its own SUBSCRIBE,
+      // which ioredis pipelines AFTER our already-issued UNSUBSCRIBE on the shared
+      // subscriber connection — leaving the channel subscribed.
+      if (!this.channels.has(channel) && this.subscribedChannels.delete(channel)) {
         try {
           await this.subscriber.unsubscribe(channel);
         } catch (err) {
