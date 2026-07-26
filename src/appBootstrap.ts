@@ -22,6 +22,10 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env): void {
   // SSE-SEC-001 Part A: absolute SSE session cap (bounds revoked-token staleness).
   // MUST be <= the access-token TTL; a typo fails boot like the sibling tuning envs.
   validateNumericEnv('SSE_MAX_SESSION_MS', env.SSE_MAX_SESSION_MS, 15 * 60 * 1000);
+  // SSE-BUG-002 part 2: deadline on the first-writer Redis SUBSCRIBE. Keep it well
+  // below SSE_IDLE_TIMEOUT_MS — it exists to convert a wedged subscriber into the
+  // fail-fast long before the idle reaper would notice.
+  validateNumericEnv('SSE_SUBSCRIBE_TIMEOUT_MS', env.SSE_SUBSCRIBE_TIMEOUT_MS, 10_000);
   validateNumericEnv('SVC_INTERNAL_TIMEOUT_MS', env.SVC_INTERNAL_TIMEOUT_MS, 5000);
   validateNumericEnv('SVC_RUN_OWNER_CACHE_TTL_MS', env.SVC_RUN_OWNER_CACHE_TTL_MS, 5 * 60 * 1000);
   validateNumericEnv('SVC_RUN_OWNER_NEG_CACHE_TTL_MS', env.SVC_RUN_OWNER_NEG_CACHE_TTL_MS, 5000);

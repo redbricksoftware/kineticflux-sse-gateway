@@ -38,6 +38,7 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `SSE_HEARTBEAT_MS` | no | `15000` | SSE comment heartbeat interval (ms) |
 | `SSE_IDLE_TIMEOUT_MS` | no | `600000` | Idle-connection reaper timeout (ms) |
 | `SSE_MAX_SESSION_MS` | no | `900000` | Absolute per-connection SSE session ceiling (ms); forces a reconnect + fresh auth even on a continuously-active stream. **Set ≤ the access-token TTL** (`JWT_ACCESS_EXPIRES_IN`, svc default 15 min) — a larger value would let a revoked token outlive one token lifetime on a live stream, defeating the re-auth bound (SSE-SEC-001 Part A) |
+| `SSE_SUBSCRIBE_TIMEOUT_MS` | no | `10000` | Deadline on the first-writer Redis `SUBSCRIBE` (ms). The subscriber client runs with `maxRetriesPerRequest: null` and no `commandTimeout` so a long-lived subscription survives reconnects, which also means a `SUBSCRIBE` into a wedged connection can pend forever. At this deadline the subscribe is abandoned and every writer on the channel is failed fast, so each `EventSource` reconnects and re-elects a fresh first-writer. **Keep it well under `SSE_IDLE_TIMEOUT_MS`** — otherwise viewers sit on a heartbeating but event-dead stream until the idle reaper notices (SSE-BUG-002 part 2) |
 | `SVC_INTERNAL_TIMEOUT_MS` | no | `5000` | Run-ownership fetch timeout (ms) |
 | `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (not-found/error) ownership cache TTL (ms) |

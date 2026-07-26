@@ -927,11 +927,93 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     delete process.env.SSE_HEARTBEAT_MS;
     delete process.env.SSE_IDLE_TIMEOUT_MS;
     delete process.env.SSE_MAX_SESSION_MS;
+    delete process.env.SSE_SUBSCRIBE_TIMEOUT_MS;
+  });
+
+  // ── SSE-BUG-002(2): a HUNG first-writer SUBSCRIBE must fail-fast its piggybackers ──
+  // The reject path already fail-fasts every piggybacked writer so each EventSource
+  // reconnects and re-elects a fresh first-writer. A SUBSCRIBE that simply never
+  // settles had no equivalent: the subscriber client is deliberately built with
+  // maxRetriesPerRequest:null and no commandTimeout (redisClients.provider.ts), so
+  // nothing else ever converts the hang into a rejection.
+  describe('bounded first-writer SUBSCRIBE (SSE-BUG-002 part 2)', () => {
+    it('fail-fasts the first-writer AND its piggybackers when the SUBSCRIBE hangs past the deadline', async () => {
+      process.env.SSE_SUBSCRIBE_TIMEOUT_MS = '10000';
+      process.env.SSE_IDLE_TIMEOUT_MS = '600000'; // idle reaper is an order of magnitude away
+      const { service, subscriber, slots, logger } = await buildService();
+      subscriber.subscribe.mockImplementationOnce(
+        () =>
+          new Promise<void>(() => {
+            /* never settles — wedged subscriber connection */
+          }),
+      );
+
+      const resA = makeRes(); // first-writer, suspends on the hung SUBSCRIBE
+      const resB = makeRes(); // piggybacks onto that pending SUBSCRIBE
+
+      void service.subscribe('run-hang-ff', 'org-abc', asResponse(resA));
+      await Promise.resolve();
+      void service.subscribe('run-hang-ff', 'org-abc', asResponse(resB));
+      await flush();
+      expect(subscriber.subscribe).toHaveBeenCalledTimes(1); // B reused the channel
+      expect(resB.end).not.toHaveBeenCalled(); // B looks healthy — heartbeating, event-dead
+
+      // Short of the deadline nothing is torn down.
+      jest.advanceTimersByTime(9000);
+      await flush(10);
+      expect(resA.end).not.toHaveBeenCalled();
+      expect(resB.end).not.toHaveBeenCalled();
+
+      // Cross the deadline: the hang becomes a rejection and takes the fail-fast path.
+      jest.advanceTimersByTime(2000);
+      await flush(10);
+
+      expect(resA.end).toHaveBeenCalled();
+      expect(resB.end).toHaveBeenCalled(); // the piggybacker no longer waits out the idle window
+      expect(slots.release).toHaveBeenCalledTimes(2); // both slots reclaimed, once each
+      expect(subscriber.unsubscribe).not.toHaveBeenCalled(); // never subscribed → no UNSUBSCRIBE
+      expect(logger.calls).toContainEqual(
+        expect.objectContaining({
+          level: 'error',
+          message: 'SSE subscribe failed',
+          meta: expect.objectContaining({ channel: 'kf:run:run-hang-ff', timedOut: true }) as unknown,
+        }),
+      );
+
+      // The channel is left clean, so the reconnecting clients re-elect a fresh first-writer.
+      subscriber.subscribe.mockResolvedValueOnce(undefined);
+      void service.subscribe('run-hang-ff', 'org-abc', asResponse(makeRes()));
+      await flush(10);
+      expect(subscriber.subscribe).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not tear down a healthy stream when the SUBSCRIBE resolves before the deadline', async () => {
+      process.env.SSE_SUBSCRIBE_TIMEOUT_MS = '10000';
+      process.env.SSE_IDLE_TIMEOUT_MS = '600000';
+      const { service, subscriber, slots } = await buildService();
+
+      const res = makeRes();
+      await service.subscribe('run-fast', 'org-abc', asResponse(res));
+      await flush(10);
+
+      // Well past the subscribe deadline — the timer must have been cleared on success,
+      // so a long-lived healthy stream is never reaped by it.
+      jest.advanceTimersByTime(60_000);
+      await flush(10);
+
+      expect(res.end).not.toHaveBeenCalled();
+      expect(slots.release).not.toHaveBeenCalled();
+      expect(subscriber.isSubscribed('kf:run:run-fast')).toBe(true);
+    });
   });
 
   // ── SSE-BUG-002(1): a hung/wedged subscriber must never pin a socket or leak a slot ──
+  // The idle reaper is the BACKSTOP for a hung SUBSCRIBE; the subscribe deadline above
+  // normally fires first, so it is pushed beyond the idle window here to isolate the
+  // backstop and keep it independently covered.
   it('SSE-BUG-002(1): a first-writer SUBSCRIBE that never resolves is idle-reaped and its slot released', async () => {
     process.env.SSE_IDLE_TIMEOUT_MS = '600000';
+    process.env.SSE_SUBSCRIBE_TIMEOUT_MS = '900000';
     const { service, subscriber, slots } = await buildService();
     subscriber.subscribe.mockImplementationOnce(
       () =>

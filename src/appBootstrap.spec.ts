@@ -126,4 +126,19 @@ describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
       }),
     ).toThrow(/SSE_MAX_SESSION_MS/);
   });
+
+  // SSE-BUG-002 part 2: the first-writer SUBSCRIBE deadline is boot-validated like its
+  // siblings. A typo must fail boot rather than fall back to the default, because the
+  // value is what bounds a wedged subscriber into the fail-fast.
+  it('throws on a bad SSE_SUBSCRIBE_TIMEOUT_MS even when the required vars are present (SSE-BUG-002 part 2)', () => {
+    expect(() =>
+      validateBootEnv({
+        NODE_ENV: 'production',
+        SVC_INTERNAL_URL: 'https://svc.internal:3000',
+        SVC_INTERNAL_TOKEN: 'tok',
+        JWT_ACCESS_SECRET: 'a'.repeat(48),
+        SSE_SUBSCRIBE_TIMEOUT_MS: 'not-a-number',
+      }),
+    ).toThrow(/SSE_SUBSCRIBE_TIMEOUT_MS/);
+  });
 });

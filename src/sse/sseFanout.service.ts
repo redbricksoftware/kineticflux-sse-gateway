@@ -25,6 +25,17 @@ interface ParsedFrame {
   isFinished: boolean;
 }
 
+/**
+ * Marks a first-writer SUBSCRIBE abandoned at its deadline (SSE-BUG-002 part 2), so the
+ * rollback path can distinguish a wedged subscriber from a Redis-reported failure.
+ */
+class SubscribeTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Redis SUBSCRIBE did not settle within ${timeoutMs}ms`);
+    this.name = 'SubscribeTimeoutError';
+  }
+}
+
 type WriteFn = (ch: string, pf: ParsedFrame) => void;
 interface ConnEntry {
   /** Deliver a dispatched frame to this connection. */
@@ -52,6 +63,11 @@ export class SseFanoutService implements OnModuleInit {
   // TTL (JWT_ACCESS_EXPIRES_IN) for that re-auth guarantee to hold; default aligns
   // to the ~15-min access-token TTL.
   private readonly maxSessionMs = parseNumericEnv('SSE_MAX_SESSION_MS', 15 * 60 * 1000);
+  // SSE-BUG-002 part 2: hard deadline on the first-writer SUBSCRIBE — see
+  // subscribeWithDeadline(). Generous enough to ride out a normal ioredis reconnect
+  // backoff, but orders of magnitude under the idle window so a wedged subscriber is
+  // converted into the existing fail-fast instead of stranding piggybacked viewers.
+  private readonly subscribeTimeoutMs = parseNumericEnv('SSE_SUBSCRIBE_TIMEOUT_MS', 10_000);
 
   /** channel -> set of per-connection entries. Exactly one Redis SUBSCRIBE per channel. */
   private readonly channels = new Map<string, Set<ConnEntry>>();
@@ -113,6 +129,49 @@ export class SseFanoutService implements OnModuleInit {
         }
       }
     });
+  }
+
+  /**
+   * SSE-BUG-002 part 2: issue the first-writer SUBSCRIBE under a hard deadline.
+   *
+   * The SUBSCRIBER client is deliberately built with `maxRetriesPerRequest: null` and NO
+   * `commandTimeout` (redisClients.provider.ts) — a long-lived SUBSCRIBE must survive
+   * extended reconnects so ioredis can auto-resubscribe the channel set. The flip side is
+   * that a SUBSCRIBE issued into a wedged connection can pend FOREVER, and nothing else
+   * in the stack converts that hang into a rejection.
+   *
+   * That gap mattered because the caller's rollback fail-fasts every piggybacked writer
+   * so each EventSource reconnects and re-elects a fresh first-writer (SSE-BUG-001) — and
+   * a hang bypassed it entirely. The hung first-writer was still reaped by its pre-armed
+   * idle timer, but its cleanup() saw a piggybacker on the channel, so the channel
+   * survived in `channels` with `subscribedChannels` never populated: the piggybacker
+   * kept a heartbeating, healthy-looking SSE stream on a channel Redis was never
+   * subscribed to, and saw nothing of the run for up to SSE_IDLE_TIMEOUT_MS while it
+   * actually completed. Rejecting at the deadline routes the hang through that same
+   * fail-fast, so the symptom is bounded by seconds instead of the idle window.
+   *
+   * `Promise.race` attaches handlers to BOTH inputs, so a SUBSCRIBE that rejects late
+   * (after the deadline already won the race) is still handled and cannot surface as an
+   * unhandled rejection. A SUBSCRIBE that RESOLVES late leaves at most one orphaned Redis
+   * subscription with no `channels` entry: the dispatcher drops messages on it, and the
+   * next viewer's SUBSCRIBE — idempotent server-side — re-adopts the channel and
+   * repopulates `subscribedChannels`. Bounded and self-healing, so a late resolve needs
+   * no compensating UNSUBSCRIBE here.
+   */
+  private async subscribeWithDeadline(channel: string): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.subscriber.subscribe(channel),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new SubscribeTimeoutError(this.subscribeTimeoutMs)), this.subscribeTimeoutMs);
+        }),
+      ]);
+    } finally {
+      // Always clear: on the success path this is what keeps a healthy long-lived stream
+      // from being torn down (and the event loop pinned) by a stray deadline timer.
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async subscribe(runId: string, orgId: string, res: Response): Promise<void> {
@@ -298,7 +357,7 @@ export class SseFanoutService implements OnModuleInit {
       this.channels.set(channel, set);
       set.add(entry);
       try {
-        await this.subscriber.subscribe(channel);
+        await this.subscribeWithDeadline(channel);
       } catch (err) {
         // SSE-BUG-001 / SSE-SEC-003: guard the two ways this rollback could
         // double-release the slot: (a) the client may have already
@@ -312,7 +371,7 @@ export class SseFanoutService implements OnModuleInit {
         // second time.
         if (cleaned) return;
         cleaned = true;
-        this.logger.error('SSE subscribe failed', { channel, err });
+        this.logger.error('SSE subscribe failed', { channel, err, timedOut: err instanceof SubscribeTimeoutError });
         // Remove OUR entry, snapshot any writers that piggybacked during the
         // pending subscribe, then delete the channel from the registry NOW
         // (before the release await) so no late joiner attaches to a set whose
