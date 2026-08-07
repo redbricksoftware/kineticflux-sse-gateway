@@ -141,4 +141,62 @@ describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
       }),
     ).toThrow(/SSE_SUBSCRIBE_TIMEOUT_MS/);
   });
+
+  // ── 2026-08-07-ssefanoutser-1-4: opt-in session-cap ≤ access-token-TTL cross-check ──
+  // The absolute per-session cap (SSE_MAX_SESSION_MS) MUST be ≤ the access-token TTL for
+  // the re-auth guarantee to hold, but the gateway never reads the TTL (JWT_ACCESS_EXPIRES_IN
+  // is svc's env). This OPT-IN check fails boot when the operator supplies ACCESS_TOKEN_TTL_MS
+  // and the cap exceeds it; when the env is absent, behavior is unchanged (can't check what
+  // the gateway isn't given). The unenforced-by-default residual is tracked in review-roulette/findings.md.
+  const prodBase = {
+    NODE_ENV: 'production',
+    SVC_INTERNAL_URL: 'https://svc.internal:3000',
+    SVC_INTERNAL_TOKEN: 'tok',
+    JWT_ACCESS_SECRET: 'a'.repeat(48),
+  };
+
+  it('fails boot when ACCESS_TOKEN_TTL_MS is set and SSE_MAX_SESSION_MS exceeds it (ssefanoutser-1-4)', () => {
+    expect(() =>
+      validateBootEnv({
+        ...prodBase,
+        SSE_MAX_SESSION_MS: '900000', // 15 min
+        ACCESS_TOKEN_TTL_MS: '600000', // 10 min — cap must not exceed this
+      }),
+    ).toThrow(/SSE_MAX_SESSION_MS.*ACCESS_TOKEN_TTL_MS|ACCESS_TOKEN_TTL_MS/);
+  });
+
+  it('fails boot when the DEFAULT SSE_MAX_SESSION_MS (15m) exceeds a supplied ACCESS_TOKEN_TTL_MS (ssefanoutser-1-4)', () => {
+    // SSE_MAX_SESSION_MS unset → default 15*60*1000 = 900000, which exceeds a 10-min TTL.
+    expect(() => validateBootEnv({ ...prodBase, ACCESS_TOKEN_TTL_MS: '600000' })).toThrow(/SSE_MAX_SESSION_MS/);
+  });
+
+  it('boots when ACCESS_TOKEN_TTL_MS is absent even with a very large SSE_MAX_SESSION_MS (opt-in, unchanged default)', () => {
+    // No TTL supplied → nothing to check against; the cap is left as-is (must NOT become a
+    // hard cross-service dependency).
+    expect(() => validateBootEnv({ ...prodBase, SSE_MAX_SESSION_MS: '3600000' })).not.toThrow();
+  });
+
+  it('boots when ACCESS_TOKEN_TTL_MS is set and SSE_MAX_SESSION_MS is within it (present-and-satisfied)', () => {
+    expect(() =>
+      validateBootEnv({
+        ...prodBase,
+        SSE_MAX_SESSION_MS: '600000', // 10 min
+        ACCESS_TOKEN_TTL_MS: '900000', // 15 min — cap is safely under
+      }),
+    ).not.toThrow();
+  });
+
+  it('boots when SSE_MAX_SESSION_MS exactly equals ACCESS_TOKEN_TTL_MS (≤ boundary is inclusive)', () => {
+    expect(() =>
+      validateBootEnv({
+        ...prodBase,
+        SSE_MAX_SESSION_MS: '600000',
+        ACCESS_TOKEN_TTL_MS: '600000',
+      }),
+    ).not.toThrow();
+  });
+
+  it('fails boot on a malformed ACCESS_TOKEN_TTL_MS (validated like the sibling numeric envs)', () => {
+    expect(() => validateBootEnv({ ...prodBase, ACCESS_TOKEN_TTL_MS: 'not-a-number' })).toThrow(/ACCESS_TOKEN_TTL_MS/);
+  });
 });

@@ -1,6 +1,6 @@
 import helmet from 'helmet';
 import type { INestApplication, NestApplicationOptions } from '@nestjs/common';
-import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv } from './bootValidation.js';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv, validateSessionCapWithinTokenTtl } from './bootValidation.js';
 
 /**
  * Boot-time env validation, extracted from main.ts so the ordered validator
@@ -41,6 +41,12 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env): void {
   // Class-expansion of SSE-SEC-005: the only other numeric tuning env using a
   // silent-fallback Number(...) pattern with no boot validation (redisClients.provider.ts).
   validateNumericEnv('SSE_REDIS_COMMAND_TIMEOUT_MS', env.SSE_REDIS_COMMAND_TIMEOUT_MS, 5000);
+
+  // ssefanoutser-1-4: OPT-IN cross-check — when the operator supplies the access-token
+  // TTL (ACCESS_TOKEN_TTL_MS), fail boot if the absolute SSE session cap exceeds it, so
+  // the re-auth bound (SSE-SEC-001 Part A) can't be silently raised past token expiry.
+  // No-op when ACCESS_TOKEN_TTL_MS is unset (documented residual in review-roulette/findings.md).
+  validateSessionCapWithinTokenTtl(env.SSE_MAX_SESSION_MS, env.ACCESS_TOKEN_TTL_MS);
 }
 
 /**

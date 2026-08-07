@@ -125,6 +125,35 @@ export function parseNumericEnv(name: string, defaultVal: number): number {
 }
 
 /**
+ * ssefanoutser-1-4: OPT-IN cross-check that the absolute per-session SSE cap does
+ * not exceed the access-token TTL.
+ *
+ * SseFanoutService's `SSE_MAX_SESSION_MS` closes a stream (forcing the EventSource
+ * to reconnect through the full auth + run-ownership guard with a fresh token) to
+ * bound how long a revoked/expired principal can keep a live stream. That bound
+ * only holds while the cap is <= the access-token TTL — but the gateway never reads
+ * the TTL (`JWT_ACCESS_EXPIRES_IN` is svc's env; the gateway only VERIFIES tokens,
+ * it never issues them), so the invariant cannot be enforced unconditionally.
+ *
+ * This makes it enforceable WHEN the operator opts in by supplying the access-token
+ * TTL (in ms) via `ACCESS_TOKEN_TTL_MS`: a `SSE_MAX_SESSION_MS` that exceeds it
+ * FAILS BOOT (fail-closed — matching every other guard in this file and svc's
+ * "refuses to boot if CORS unset" precedent). When `ACCESS_TOKEN_TTL_MS` is absent
+ * the cap is left unchanged — we cannot check a bound we are not given, and this must
+ * NOT become a hard cross-service dependency. Both values reuse `validateNumericEnv`
+ * so a malformed number fails boot with the same message shape as the sibling envs.
+ * The residual (unenforced by default) is tracked in meta/review-roulette/findings.md.
+ */
+export function validateSessionCapWithinTokenTtl(maxSessionRaw: string | undefined, tokenTtlRaw: string | undefined): void {
+  if (tokenTtlRaw === undefined || tokenTtlRaw === '') return; // opt-in: nothing supplied → nothing to check
+  const tokenTtlMs = validateNumericEnv('ACCESS_TOKEN_TTL_MS', tokenTtlRaw, 0);
+  const maxSessionMs = validateNumericEnv('SSE_MAX_SESSION_MS', maxSessionRaw, 15 * 60 * 1000);
+  if (maxSessionMs > tokenTtlMs) {
+    throw new Error(`SSE_MAX_SESSION_MS (${maxSessionMs}) must be <= ACCESS_TOKEN_TTL_MS (${tokenTtlMs}): a session cap larger than the access-token TTL lets a revoked/expired principal keep a live SSE stream past token expiry (ssefanoutser-1-4).`);
+  }
+}
+
+/**
  * Parses + requires CORS_ALLOWED_ORIGINS outside development. Returns the
  * trimmed, non-empty origin list (empty in dev). No '*' reflection.
  */
