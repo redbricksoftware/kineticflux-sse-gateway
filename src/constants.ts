@@ -7,6 +7,29 @@
  */
 export { RUN_EVENTS_CHANNEL_PREFIX, runEventsChannel } from '@kineticflux/shared-dto/run-events';
 
+// Type-only import (erased at compile) so pulling in the terminal-event vocabulary
+// adds NOTHING to the gateway's runtime bundle — the gateway is a framework-free
+// shared-dto consumer (declares no typeorm/class-validator/@nestjs/swagger), and
+// runEvent.dto is a plain type/const module regardless.
+import type { RunEventType } from '@kineticflux/shared-dto/runs/runEvent.dto';
+
+/**
+ * Terminal run-event discriminant (`run-finished`). The published `run-finished`
+ * event is what gates SseFanoutService's PROACTIVE per-org slot cleanup (its
+ * writer calls cleanup() when this fires); if it silently stopped matching, a
+ * finished stream would be reclaimed only by the 10-min idle / 15-min session
+ * reaper, holding the org slot in the meantime.
+ *
+ * Sourced from shared-dto's canonical `RunEventType` (derived from
+ * `RUN_EVENT_TYPES`) — the SAME anti-drift discipline that centralizes
+ * `RUN_EVENTS_CHANNEL_PREFIX` above (audit MEDIUM-4). Typing the constant against
+ * `RunEventType` means a rename of the member in shared-dto's `RUN_EVENT_TYPES`
+ * fails THIS gateway's typecheck/build loudly instead of silently disabling
+ * proactive cleanup. `constants.spec.ts` additionally asserts, at runtime, that
+ * `RUN_EVENT_TYPES` still contains this member (2026-08-07-ssefanoutser-1-1).
+ */
+export const RUN_FINISHED_EVENT_TYPE: RunEventType = 'run-finished';
+
 /** Canonical service name used for structured logging and module registration. */
 export const SERVICE_NAME = 'sse-gateway';
 

@@ -6,7 +6,7 @@ import { KFLoggerMock } from '@kineticflux/logger/testing';
 import { SseFanoutService } from './sseFanout.service.js';
 import { OrgSlotAccountingService, type AdmitResult } from './orgSlotAccounting.service.js';
 import { SUBSCRIBER_REDIS } from '../redis/tokens.js';
-import { runEventsChannel, RUN_EVENTS_CHANNEL_PREFIX } from '../constants.js';
+import { runEventsChannel, RUN_EVENTS_CHANNEL_PREFIX, RUN_FINISHED_EVENT_TYPE } from '../constants.js';
 
 /** Mock Express Response capturing written SSE frames + emitting lifecycle events. */
 interface MockRes {
@@ -305,6 +305,25 @@ describe('SseFanoutService', () => {
     expect(res.end).toHaveBeenCalled();
   });
 
+  // ── ssefanoutser-1-1: proactive cleanup keys on the shared-sourced sentinel ──
+  // Emit a message whose type is the shared-dto-sourced RUN_FINISHED_EVENT_TYPE (not a
+  // restated literal). The dispatcher's isFinished must fire for this exact value, so a
+  // rename that flowed through the shared constant keeps proactive cleanup working; a
+  // regression that hardcoded a different string would fail this test.
+  it('ssefanoutser-1-1: a message typed as the shared-sourced RUN_FINISHED_EVENT_TYPE triggers proactive cleanup', async () => {
+    const res = makeRes();
+    void service.subscribe('run-sentinel', 'org-abc', asResponse(res));
+    await flush();
+
+    redis.emit('message', runEventsChannel('run-sentinel'), JSON.stringify({ type: RUN_FINISHED_EVENT_TYPE, runId: 'run-sentinel' }));
+    await flush(); // drain async cleanup (unsubscribe + release + end)
+
+    expect(RUN_FINISHED_EVENT_TYPE).toBe('run-finished'); // the canonical terminal discriminant
+    expect(redis.unsubscribe).toHaveBeenCalledWith(runEventsChannel('run-sentinel'));
+    expect(res.end).toHaveBeenCalled();
+    expect(slots.release).toHaveBeenCalledWith('org-abc', connIdFromCall(slots));
+  });
+
   it('429s over limit when OrgSlotAccountingService denies admission (SSE-PERF-001 integration point)', async () => {
     process.env.SSE_PER_ORG_LIMIT = '50';
     const deniedSlots = makeSlots({ admit: jest.fn().mockResolvedValue({ admitted: false, count: 50 }) });
@@ -316,6 +335,26 @@ describe('SseFanoutService', () => {
     expect(deniedSlots.admit).toHaveBeenCalledWith('o1', expect.any(String));
     expect(res.statusCode).toBe(429);
     expect(res.end).toHaveBeenCalledWith(JSON.stringify({ error: 'too_many_streams', limit: 50 }));
+
+    delete process.env.SSE_PER_ORG_LIMIT;
+  });
+
+  // ── ssefanoutser-1-3: 429 body reports admit()'s enforced count, not the local copy ──
+  // OrgSlotAccountingService.admit() and SseFanoutService each read SSE_PER_ORG_LIMIT via
+  // their OWN parseNumericEnv, so the two copies can diverge. The 429 body must report the
+  // limit admit() actually enforced (its returned `count`), NOT SseFanoutService's local
+  // this.perOrgLimit. Mutation-proof: perOrgLimit=50 here but admit() returns count=77.
+  it('ssefanoutser-1-3: the too_many_streams 429 body reports admit()-enforced count, not the local perOrgLimit copy', async () => {
+    process.env.SSE_PER_ORG_LIMIT = '50'; // SseFanoutService.perOrgLimit === 50
+    const deniedSlots = makeSlots({ admit: jest.fn().mockResolvedValue({ admitted: false, count: 77 }) });
+    const { service: svc } = await buildService({ slots: deniedSlots });
+
+    const res = makeRes();
+    await svc.subscribe('r1', 'o1', asResponse(res));
+
+    expect(res.statusCode).toBe(429);
+    // Reports 77 (admit()'s enforced count) — NOT 50 (SseFanoutService's own env read).
+    expect(res.end).toHaveBeenCalledWith(JSON.stringify({ error: 'too_many_streams', limit: 77 }));
 
     delete process.env.SSE_PER_ORG_LIMIT;
   });

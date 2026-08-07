@@ -3,7 +3,7 @@ import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import type { Response } from 'express';
 import type { Redis } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
-import { runEventsChannel } from '../constants.js';
+import { runEventsChannel, RUN_FINISHED_EVENT_TYPE } from '../constants.js';
 import { SUBSCRIBER_REDIS } from '../redis/tokens.js';
 import { parseNumericEnv } from '../bootValidation.js';
 import { OrgSlotAccountingService } from './orgSlotAccounting.service.js';
@@ -115,7 +115,10 @@ export class SseFanoutService implements OnModuleInit {
       const safeData = message.replace(/\r\n|\r|\n/g, '\ndata: ');
       // No `id:` line — see SSE-GW-2 comment in the writer below.
       const frame = `event: ${safeType}\ndata: ${safeData}\n\n`;
-      const isFinished = parsed.type === 'run-finished';
+      // Sentinel sourced from shared-dto (see constants.ts RUN_FINISHED_EVENT_TYPE)
+      // so a terminal-event rename cannot silently disable proactive cleanup below
+      // (2026-08-07-ssefanoutser-1-1).
+      const isFinished = parsed.type === RUN_FINISHED_EVENT_TYPE;
       const msgRunId = typeof parsed.runId === 'string' ? parsed.runId : '';
 
       const pf: ParsedFrame = { msgRunId, safeType, frame, isFinished };
@@ -180,11 +183,16 @@ export class SseFanoutService implements OnModuleInit {
     // INCR/DECR counter, so a crashed/SIGKILLed gateway self-heals the org's
     // slot count instead of leaking it forever.
     const connId = randomUUID();
-    const { admitted } = await this.slots.admit(orgId, connId);
+    const { admitted, count } = await this.slots.admit(orgId, connId);
     if (!admitted) {
       res.statusCode = 429;
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ error: 'too_many_streams', limit: this.perOrgLimit }));
+      // Report the limit admit() ACTUALLY enforced (its returned `count`), not this
+      // service's own SSE_PER_ORG_LIMIT read. OrgSlotAccountingService and
+      // SseFanoutService each parse SSE_PER_ORG_LIMIT independently, so the two copies
+      // can diverge; the 429 body must reflect the real admission decision, not the
+      // local duplicate (2026-08-07-ssefanoutser-1-3).
+      res.end(JSON.stringify({ error: 'too_many_streams', limit: count }));
       return;
     }
 
