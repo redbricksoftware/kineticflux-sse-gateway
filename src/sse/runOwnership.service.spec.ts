@@ -14,6 +14,8 @@ interface MockResponse {
   ok: boolean;
   status: number;
   json: () => Promise<unknown>;
+  /** Present only in the runownership-1-3 body-discard tests; real fetch always sets it. */
+  body?: { cancel: () => Promise<void> } | null;
 }
 type FetchMock = jest.Mock<Promise<MockResponse>, [url: string, init: { method: string; headers: Record<string, string>; signal: AbortSignal }]>;
 
@@ -26,6 +28,32 @@ const BASE = 'https://svc.internal:3000';
 
 /** Deterministic distinct run UUIDs for the miss-rate tests. */
 const runUuid = (i: number): string => `${i.toString().padStart(8, '0')}-0000-0000-0000-000000000000`;
+
+const ok200 = (org: string): MockResponse => ({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: org }) });
+const notFound = (): MockResponse => ({ ok: false, status: 404, json: () => Promise.resolve({}) });
+
+/**
+ * Arms `fetchMock` so every call hangs until released, and returns the queue of
+ * resolvers. Needed by the runownership-1-1 concurrency tests: the TOCTOU only exists
+ * while lookups are IN FLIGHT, so the fetches must not settle on their own.
+ */
+function deferFetches(mock: FetchMock): Array<(r: MockResponse) => void> {
+  const resolvers: Array<(r: MockResponse) => void> = [];
+  mock.mockImplementation(
+    () =>
+      new Promise<MockResponse>((resolve) => {
+        resolvers.push(resolve);
+      }),
+  );
+  return resolvers;
+}
+
+/** Swallow a rejection so an over-budget promise never trips Node's unhandled-rejection path. */
+const settleOutcome = (p: Promise<string | null>): Promise<'resolved' | 'limited' | 'error'> =>
+  p.then(
+    () => 'resolved' as const,
+    (e: unknown) => (e instanceof RunOwnershipRateLimitedError ? ('limited' as const) : ('error' as const)),
+  );
 
 describe('RunOwnershipService', () => {
   let logger: KFLoggerMock;
@@ -578,6 +606,287 @@ describe('RunOwnershipService', () => {
 
     delete process.env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE;
     delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  // ── runownership-1-1: gate/charge TOCTOU — provisional hold + refund ────────────
+  //
+  // The gate used to be a PURE read taken before the fetch, with the charge
+  // landing only in the .then() after it settled. N parallel lookups for N
+  // DISTINCT runs therefore all passed a gate none of them had paid for (the
+  // single-flight map only collapses SAME-run lookups), so the 20-misses/window
+  // budget bounded sequential probing only. The gate now takes a provisional
+  // hold in the same synchronous step, refunded when the lookup turns out to be
+  // legitimate own-org traffic (SSE-BUG-006 semantics preserved).
+
+  it('runownership-1-1: a CONCURRENT burst of DISTINCT-run lookups is bounded by the miss budget', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '3';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const release = deferFetches(fetchMock);
+
+    // 10 distinct run UUIDs fired in ONE tick: nothing is coalesced (distinct
+    // runs) and nothing has settled, so pre-fix all 10 reached svc.
+    const outcomes = Array.from({ length: 10 }, (_, i) => settleOutcome(s.getRunOrg(runUuid(i), undefined, ORG, 'burst-prober')));
+
+    // Asserted SYNCHRONOUSLY — before any lookup can settle and charge — because
+    // that in-flight instant is exactly where the old gate leaked.
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    release.forEach((r) => {
+      r(notFound());
+    });
+    const results = await Promise.all(outcomes);
+    expect(results.filter((r) => r === 'resolved')).toHaveLength(3);
+    expect(results.filter((r) => r === 'limited')).toHaveLength(7);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('runownership-1-1 / SSE-BUG-006: own-org bursts stay free — the provisional hold is REFUNDED, so repeated bursts never accumulate charge', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '3';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue(ok200(ORG));
+
+    // Four back-to-back bursts of 3 concurrent distinct own-org runs = 12
+    // lookups, 4x the budget. Without the refund, burst 2 would be 429'd.
+    for (let round = 0; round < 4; round++) {
+      const ps = Array.from({ length: 3 }, (_, i) => s.getRunOrg(runUuid(round * 3 + i), undefined, ORG, 'busy-viewer'));
+      await expect(Promise.all(ps)).resolves.toEqual([ORG, ORG, ORG]);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(12);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('runownership-1-1 / SSE-PERF-005: coalesced same-run callers charge the budget exactly ONCE — not once per caller, not zero', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '3';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    let release!: (r: MockResponse) => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<MockResponse>((resolve) => {
+          release = resolve;
+        }),
+    );
+
+    const ps = [0, 1, 2].map(() => s.getRunOrg(RUN, undefined, ORG, 'u'));
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    release(notFound());
+    await expect(Promise.all(ps)).resolves.toEqual([null, null, null]);
+
+    // Exactly ONE of the 3 slots was spent by those three callers: two more
+    // distinct misses fit, the third does not. Three charges (one per coalesced
+    // caller) would have 429'd the first of these; zero charges would have let
+    // all three through.
+    fetchMock.mockResolvedValue(notFound());
+    await expect(s.getRunOrg(runUuid(1), undefined, ORG, 'u')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(2), undefined, ORG, 'u')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(3), undefined, ORG, 'u')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('runownership-1-1: a hold taken in one window is NOT refunded into the next (rollover accounting)', async () => {
+    jest.useFakeTimers();
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '1';
+    process.env.SVC_RUN_OWNER_MISS_WINDOW_MS = '60000';
+    process.env.SVC_INTERNAL_TIMEOUT_MS = '120000'; // longer than the window: the lookup is genuinely still in flight
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const release = deferFetches(fetchMock);
+
+    // Window 1: an own-org lookup takes a hold and is left in flight.
+    const slow = s.getRunOrg(runUuid(0), undefined, ORG, 'u');
+    // Roll into window 2 while that hold is still outstanding.
+    jest.advanceTimersByTime(61_000);
+    // Window 2 spends its single slot on a real (404) miss.
+    const fresh = s.getRunOrg(runUuid(1), undefined, ORG, 'u');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    release[0](ok200(ORG)); // refundable, but belongs to the PREVIOUS window
+    release[1](notFound()); // window 2's chargeable miss
+    await expect(slow).resolves.toBe(ORG);
+    await expect(fresh).resolves.toBeNull();
+
+    // Window 2's budget is spent. A refund misapplied to window 2's counter
+    // would have zeroed it and let this lookup through.
+    await expect(s.getRunOrg(runUuid(2), undefined, ORG, 'u')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+    delete process.env.SVC_RUN_OWNER_MISS_WINDOW_MS;
+    delete process.env.SVC_INTERNAL_TIMEOUT_MS;
+  });
+
+  it('runownership-1-1: a 429 caused only by in-flight holds carries a SHORT Retry-After (one fetch timeout), not a whole window', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '1';
+    process.env.SVC_RUN_OWNER_MISS_WINDOW_MS = '60000';
+    process.env.SVC_INTERNAL_TIMEOUT_MS = '5000';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const release = deferFetches(fetchMock);
+
+    const held = settleOutcome(s.getRunOrg(runUuid(0), undefined, ORG, 'u')); // takes the only slot, stays in flight
+    const blocked = s.getRunOrg(runUuid(1), undefined, ORG, 'u').then(
+      () => null,
+      (e: unknown) => e,
+    );
+    // Synchronous: pre-fix the second lookup reached svc instead of being gated.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const err = await blocked;
+    expect(err).toBeInstanceOf(RunOwnershipRateLimitedError);
+    // The block is a HOLD, not a spent budget — it clears when the in-flight
+    // lookup settles (bounded by the fetch timeout), so a 60s Retry-After would
+    // be a lie that costs a legitimate viewer a minute.
+    expect((err as RunOwnershipRateLimitedError).retryAfterSeconds).toBe(5);
+
+    release.forEach((r) => {
+      r(ok200(ORG));
+    });
+    await held;
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+    delete process.env.SVC_RUN_OWNER_MISS_WINDOW_MS;
+    delete process.env.SVC_INTERNAL_TIMEOUT_MS;
+  });
+
+  // ── runownership-1-2: infra failures must not consume the anti-probing budget ───
+  //
+  // Every failed lookup used to be charged identically because they all fail
+  // closed to `null`. During an svc outage a legitimate viewer's EventSource
+  // retry loop burned its own budget and kept receiving 429s for up to a window
+  // AFTER svc recovered. Only an AUTHORITATIVE answer (404, or a 200 naming a
+  // different org) is evidence about the caller; everything else is infra.
+
+  it('runownership-1-2: an svc 5xx does NOT consume the miss budget', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue({ ok: false, status: 503, json: () => Promise.resolve({}) });
+
+    for (let i = 0; i < 5; i++) {
+      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).resolves.toBeNull();
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('runownership-1-2: a network/fetch error does NOT consume the miss budget', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockRejectedValue(new Error('ECONNREFUSED'));
+
+    for (let i = 0; i < 5; i++) {
+      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).resolves.toBeNull();
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('runownership-1-2: a 401 (internal-token mismatch / clock skew) does NOT consume the miss budget', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue({ ok: false, status: 401, json: () => Promise.resolve({}) });
+
+    for (let i = 0; i < 5; i++) {
+      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).resolves.toBeNull();
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('runownership-1-2: a 200 with a malformed body (svc schema drift) does NOT consume the miss budget', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: 123 }) });
+
+    for (let i = 0; i < 5; i++) {
+      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).resolves.toBeNull();
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('runownership-1-2 negative control: infra failures are free, but AUTHORITATIVE misses in the same window still add up', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+
+    // Three free infra failures...
+    fetchMock.mockResolvedValue({ ok: false, status: 502, json: () => Promise.resolve({}) });
+    for (let i = 0; i < 3; i++) {
+      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'prober')).resolves.toBeNull();
+    }
+    // ...then real probes, which still exhaust the budget on schedule.
+    fetchMock.mockResolvedValue(notFound());
+    await expect(s.getRunOrg(runUuid(3), undefined, ORG, 'prober')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(4), undefined, ORG, 'prober')).resolves.toBeNull();
+    await expect(s.getRunOrg(runUuid(5), undefined, ORG, 'prober')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+
+    // A cross-org 200 is authoritative too — still chargeable after the window rolls.
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  it('runownership-1-2 negative control: a cross-org 200 is AUTHORITATIVE and still charges', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockResolvedValue(ok200(OTHER_ORG));
+
+    await expect(s.getRunOrg(runUuid(0), undefined, ORG, 'prober')).resolves.toBe(OTHER_ORG);
+    await expect(s.getRunOrg(runUuid(1), undefined, ORG, 'prober')).resolves.toBe(OTHER_ORG);
+    await expect(s.getRunOrg(runUuid(2), undefined, ORG, 'prober')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+
+    delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+  });
+
+  // ── runownership-1-3: discard unread response bodies ──────────────────────────
+  //
+  // With Node's global fetch (undici) a Response body that is neither read nor
+  // canceled pins its socket out of the pool until GC — worst on exactly the
+  // 404/non-2xx probe paths this service exists to serve.
+
+  it('runownership-1-3: cancels the unread response body on 404', async () => {
+    const cancel = jest.fn<Promise<void>, []>().mockResolvedValue(undefined);
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, body: { cancel }, json: () => Promise.resolve({}) });
+    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('runownership-1-3: cancels the unread response body on a non-2xx', async () => {
+    const cancel = jest.fn<Promise<void>, []>().mockResolvedValue(undefined);
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 500, body: { cancel }, json: () => Promise.resolve({}) });
+    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('runownership-1-3: does NOT cancel on a 200 — json() already consumes the body', async () => {
+    const cancel = jest.fn<Promise<void>, []>().mockResolvedValue(undefined);
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, body: { cancel }, json: () => Promise.resolve({ organizationId: ORG }) });
+    await expect(service.getRunOrg(RUN)).resolves.toBe(ORG);
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it('runownership-1-3: a rejecting body.cancel() does not turn into a failed lookup or an unhandled rejection', async () => {
+    const cancel = jest.fn<Promise<void>, []>().mockRejectedValue(new Error('stream already errored'));
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, body: { cancel }, json: () => Promise.resolve({}) });
+    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('runownership-1-3: a synchronously-throwing body.cancel() (locked stream) does not fail the lookup', async () => {
+    const cancel = jest.fn<Promise<void>, []>(() => {
+      throw new TypeError('ReadableStream is locked');
+    });
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, body: { cancel }, json: () => Promise.resolve({}) });
+    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('runownership-1-3: tolerates a bodyless Response (body: null)', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, body: null, json: () => Promise.resolve({}) });
+    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
   });
 
   // ── SEC-3: HMAC wire-format contract test ─────────────────────────────────

@@ -33,8 +33,43 @@ interface CacheEntry {
 
 /** Per-(org,user) miss-counter entry for the SSE-GW-7 rate-limiter. */
 interface MissCounter {
+  /** Everything charged against this window: settled misses PLUS in-flight holds. */
   count: number;
+  /** The subset of `count` still in flight — holds not yet settled or refunded. */
+  provisional: number;
   windowStart: number;
+}
+
+/**
+ * runownership-1-1: receipt for a provisional charge, redeemed exactly once by
+ * `settleCharge`. It pins the counter OBJECT and its window so a hold taken in
+ * one window can never be settled against a later one.
+ */
+interface MissHold {
+  key: string;
+  entry: MissCounter;
+  windowStart: number;
+}
+
+/**
+ * Outcome of one svc ownership fetch.
+ *
+ * runownership-1-2: `org: null` alone cannot drive the anti-probing limiter, because
+ * the service fails closed to null for two very different reasons — svc gave a
+ * definitive "no such run", or the lookup never completed. `authoritative`
+ * separates them.
+ */
+interface OwnerLookup {
+  /** The run's owning org, or null (unknown run, or a failed-closed lookup). */
+  org: string | null;
+  /**
+   * True only when svc answered definitively about the run: a 200 carrying a
+   * valid organizationId, or a 404 "no such run". False for a network error,
+   * timeout, any other non-2xx (5xx, 401 misconfig), or a 200 whose body does
+   * not match the contract — those say something about the infrastructure, not
+   * about the caller, and must not be charged to them.
+   */
+  authoritative: boolean;
 }
 
 /**
@@ -88,14 +123,31 @@ export class RunOwnershipService {
   //  1. Keyed per (orgId, userId), NOT per org. One member probing cannot exhaust
   //     the whole org's budget and deny colleagues (insider-DoS). userId comes
   //     from the authenticated request; org-only is a defensive fallback.
-  //  2. Only CHARGEABLE misses count against the budget — a lookup that fails to
-  //     resolve to the caller's own org: unknown run (null), fetch/HTTP error
-  //     (null), or a run owned by a DIFFERENT org (a probe). A positive lookup
-  //     that resolves to the caller's OWN org is legitimate first-viewer traffic
-  //     (every newly created run is a cache miss for its first viewer) and MUST
-  //     NOT consume the budget — otherwise an org legitimately starting
-  //     >maxMissesPerWindow runs/min gets spurious 429s. Charging therefore
-  //     happens AFTER the fetch, based on the outcome — never before it.
+  //  2. Only CHARGEABLE misses count against the budget — an AUTHORITATIVE
+  //     lookup (svc answered) that did not resolve to the caller's own org:
+  //     unknown run (404), or a run owned by a DIFFERENT org (a probe). A
+  //     positive lookup that resolves to the caller's OWN org is legitimate
+  //     first-viewer traffic (every newly created run is a cache miss for its
+  //     first viewer) and MUST NOT consume the budget — otherwise an org
+  //     legitimately starting >maxMissesPerWindow runs/min gets spurious 429s.
+  //  3. runownership-1-2: an INFRASTRUCTURE failure is not evidence about the caller
+  //     and is likewise free. Network errors, timeouts, svc 5xx, a 401 from a
+  //     token/clock misconfig and a contract-violating 200 body all fail closed
+  //     to the same `null`, but charging them turns an svc outage into 429s for
+  //     legitimate viewers lasting up to a window past recovery. See
+  //     `OwnerLookup.authoritative`.
+  //
+  // runownership-1-1 (gate/charge TOCTOU): (2) used to be implemented by charging
+  // only AFTER the fetch settled, which left the gate a pure read. N parallel
+  // lookups for N DISTINCT runs therefore all passed a gate none of them had
+  // paid for — the single-flight map below only collapses SAME-run lookups — so
+  // the budget bounded sequential probing only and a burst drove unbounded
+  // HMAC-signed svc calls in one window. The gate now takes a PROVISIONAL hold
+  // in the same synchronous step (no await between the check and the charge, so
+  // the pair is atomic), and the hold is REFUNDED when the lookup turns out to
+  // be own-org or infra — which keeps (2) and (3) intact. A hold also bounds
+  // per-user CONCURRENCY at maxMissesPerWindow, which is what keeps a probe
+  // flood in check during an svc outage when (3) makes every failure free.
   //
   // This counter is in-process only — multi-replica deployments do not aggregate
   // across instances, so the effective cap is N×maxMissesPerWindow per user for N
@@ -152,23 +204,36 @@ export class RunOwnershipService {
 
   /**
    * SSE-GW-7 gate (pure — does NOT mutate the counter). Returns the number of ms
-   * remaining in the current window if the key is already at/over the miss cap
-   * (caller must short-circuit and signal 429), or `null` if a fetch is allowed.
-   * Charging is deferred to `chargeMiss`, called only on a chargeable miss.
+   * the caller should wait if the key is already at/over the miss cap (caller
+   * must short-circuit and signal 429), or `null` if a fetch is allowed.
+   * Charging is done by `chargeProvisional` immediately after a passing gate.
    */
   private missGateRemainingMs(key: string): number | null {
     const entry = this.missCounters.get(key);
     if (!entry) return null;
     const elapsed = Date.now() - entry.windowStart;
     if (elapsed >= this.missWindowMs) return null; // window rolled → allowed
-    if (entry.count >= this.maxMissesPerWindow) return this.missWindowMs - elapsed;
-    return null; // under budget
+    if (entry.count < this.maxMissesPerWindow) return null; // under budget
+    const windowRemainingMs = this.missWindowMs - elapsed;
+    // runownership-1-1: when SETTLED misses alone are still under budget, the block
+    // comes from in-flight holds, which release within one fetch timeout. A
+    // whole-window Retry-After would be a lie that costs a legitimate viewer a
+    // minute for a queue that clears in seconds. Once real misses fill the
+    // budget the honest answer is the window remainder again.
+    const settled = entry.count - entry.provisional;
+    if (settled < this.maxMissesPerWindow) return Math.min(windowRemainingMs, this.timeoutMs);
+    return windowRemainingMs;
   }
 
   /**
-   * SSE-GW-7: charge one chargeable miss against the per-(org,user) budget. Called
-   * ONLY after a fetch that failed to resolve to the caller's own org (unknown
-   * run, error, or a cross-org run) — never for a legitimate own-org resolution.
+   * runownership-1-1: take a PROVISIONAL hold on the per-(org,user) budget, called in
+   * the same synchronous step as the gate that just passed. Returns a receipt
+   * that `settleCharge` redeems once the lookup resolves — converting the hold
+   * into a spent miss, or refunding it for own-org / infra outcomes.
+   *
+   * Charging up-front (rather than only after the fetch, as before) is what
+   * closes the burst: with no await between the gate read and this mutation,
+   * N parallel lookups cannot all observe the same unpaid budget.
    *
    * SSE-SEC-004: same-key window rollover resets the entry in place, but that
    * left cross-key growth unbounded — a distinct (orgId,userId) counter, once
@@ -178,20 +243,21 @@ export class RunOwnershipService {
    * FIX-ROUND-1: at the hard cap after the sweep, evict exactly the SINGLE
    * OLDEST entry (Map iteration order == insertion order for keys never
    * re-.set() while still live — true here, since a live entry is only ever
-   * mutated in place via `entry.count += 1` above) rather than clear()ing the
-   * whole map. Unlike `cache`/storeCache (a perf cache, safe to mass-evict),
-   * `missCounters` IS the security control — a clear() at cap let any single
-   * actor's flood-to-cap wipe every OTHER (org,user)'s in-progress throttle
-   * budget process-wide, including identities already sitting at their miss
-   * cap (a rate-limiter bypass). Evicting one entry per over-cap insert
-   * disturbs at most one other identity's budget per attacker miss.
+   * mutated in place) rather than clear()ing the whole map. Unlike
+   * `cache`/storeCache (a perf cache, safe to mass-evict), `missCounters` IS the
+   * security control — a clear() at cap let any single actor's flood-to-cap wipe
+   * every OTHER (org,user)'s in-progress throttle budget process-wide, including
+   * identities already sitting at their miss cap (a rate-limiter bypass).
+   * Evicting one entry per over-cap insert disturbs at most one other identity's
+   * budget per attacker miss.
    */
-  private chargeMiss(key: string): void {
+  private chargeProvisional(key: string): MissHold {
     const now = Date.now();
     const entry = this.missCounters.get(key);
     if (entry && now - entry.windowStart < this.missWindowMs) {
       entry.count += 1;
-      return;
+      entry.provisional += 1;
+      return { key, entry, windowStart: entry.windowStart };
     }
     // About to insert a new (or window-rolled) counter — sweep expired entries
     // first to bound cross-key growth.
@@ -206,16 +272,40 @@ export class RunOwnershipService {
       const oldestKey = this.missCounters.keys().next().value;
       if (oldestKey !== undefined) this.missCounters.delete(oldestKey);
     }
-    this.missCounters.set(key, { count: 1, windowStart: now });
+    const fresh: MissCounter = { count: 1, provisional: 1, windowStart: now };
+    this.missCounters.set(key, fresh);
+    return { key, entry: fresh, windowStart: now };
+  }
+
+  /**
+   * runownership-1-1: redeem a hold taken by `chargeProvisional`. A chargeable
+   * outcome leaves the count spent; anything else refunds it.
+   *
+   * The hold is DROPPED when its counter is no longer the live one for that key
+   * — the window rolled, or the entry was evicted by the hard cap. Refunding
+   * then would hand back budget the current window never spent, and settling
+   * then would charge it for a lookup that started before it existed. Both the
+   * object identity and the window are checked: identity alone is sufficient
+   * today (rollover replaces the object wholesale), but the windowStart check
+   * keeps this correct if rollover is ever changed to reset in place.
+   */
+  private settleCharge(hold: MissHold, chargeable: boolean): void {
+    const current = this.missCounters.get(hold.key);
+    if (current === undefined || current !== hold.entry || current.windowStart !== hold.windowStart) return;
+    current.provisional = Math.max(0, current.provisional - 1);
+    if (!chargeable) current.count = Math.max(0, current.count - 1);
   }
 
   /**
    * SSE-BUG-006/ARCH-007: a lookup is a CHARGEABLE miss (counts against the
-   * anti-probing budget) only when it does not resolve to the caller's own org.
-   * A positive own-org resolution is legitimate first-viewer traffic and is free.
+   * anti-probing budget) only when svc answered AUTHORITATIVELY and the answer
+   * was not the caller's own org. A positive own-org resolution is legitimate
+   * first-viewer traffic; a non-authoritative result (runownership-1-2) says svc or
+   * the network failed, which is not the caller's doing. Both are free.
    */
-  private isChargeableMiss(resolved: string | null, callerOrgId: string): boolean {
-    return resolved !== callerOrgId;
+  private isChargeableMiss(result: OwnerLookup, callerOrgId: string): boolean {
+    if (!result.authoritative) return false;
+    return result.org !== callerOrgId;
   }
 
   /**
@@ -283,11 +373,17 @@ export class RunOwnershipService {
     if (existing) return existing;
 
     // SSE-GW-7 gate: block a NEW cache-miss fetch only when the caller's
-    // per-(org,user) budget is ALREADY exhausted by prior chargeable misses.
-    // This does NOT charge — legitimate own-org lookups (charged below only if
-    // they turn out to be misses) never trip the gate (SSE-BUG-006/ARCH-007).
-    // Cache hits and coalesced in-flight callers never reach here.
+    // per-(org,user) budget is ALREADY exhausted. Cache hits and coalesced
+    // in-flight callers never reach here.
+    //
+    // runownership-1-1: the gate and the provisional charge are ONE synchronous step
+    // — nothing between them awaits — so a parallel burst of distinct-run
+    // lookups is bounded by the budget instead of every caller reading the same
+    // unpaid counter. The hold is refunded below for own-org and infra
+    // outcomes, which is what keeps legitimate first views free
+    // (SSE-BUG-006/ARCH-007, runownership-1-2).
     const missKey = orgId ? this.missKey(orgId, userId) : undefined;
+    let hold: MissHold | undefined;
     if (missKey !== undefined) {
       const remainingMs = this.missGateRemainingMs(missKey);
       if (remainingMs !== null) {
@@ -299,18 +395,24 @@ export class RunOwnershipService {
         // Distinct from the fail-closed null: signal a retry-able 429, not a 403.
         throw new RunOwnershipRateLimitedError(remainingMs);
       }
+      hold = this.chargeProvisional(missKey);
     }
 
-    // SSE-GW-7 charge: after the fetch settles, count it against the budget ONLY
-    // if it is a chargeable miss (did not resolve to the caller's own org). The
-    // charge is chained onto the in-flight promise so it runs exactly once per
-    // distinct fetch, not once per coalesced caller (SSE-PERF-005).
-    const lookup = this.fetchOwner(flowRunId, requestId, parsed, token).then((resolved) => {
-      if (missKey !== undefined && orgId !== undefined && this.isChargeableMiss(resolved, orgId)) {
-        this.chargeMiss(missKey);
-      }
-      return resolved;
-    });
+    // The hold is settled on the in-flight promise, so it is redeemed exactly
+    // once per distinct fetch — not once per coalesced caller (SSE-PERF-005).
+    const lookup = this.fetchOwner(flowRunId, requestId, parsed, token).then(
+      (result) => {
+        if (hold !== undefined && orgId !== undefined) this.settleCharge(hold, this.isChargeableMiss(result, orgId));
+        return result.org;
+      },
+      (err: unknown) => {
+        // fetchOwner catches its own failures, so this arm should be
+        // unreachable — but an unredeemed hold would permanently shrink this
+        // key's budget for the rest of the window, so never leave one dangling.
+        if (hold !== undefined) this.settleCharge(hold, false);
+        throw err;
+      },
+    );
     this.inflight.set(flowRunId, lookup);
     try {
       return await lookup;
@@ -325,7 +427,7 @@ export class RunOwnershipService {
    * (SSE-PERF-005). `parsed` is the already-validated, path-less origin and
    * `token` the (already-non-empty) internal token.
    */
-  private async fetchOwner(flowRunId: string, requestId: string | undefined, parsed: URL, token: string): Promise<string | null> {
+  private async fetchOwner(flowRunId: string, requestId: string | undefined, parsed: URL, token: string): Promise<OwnerLookup> {
     // HMAC boundary note (SSE-GW-10): flowRunId is UUID-constrained by ParseUUIDPipe
     // (controller), so encodeURIComponent produces an identical byte sequence to the raw
     // UUID — no percent-encoding occurs. svc reconstructs the signed path from request.url's
@@ -343,19 +445,28 @@ export class RunOwnershipService {
     try {
       const resp = await fetch(url, { method: 'GET', headers, signal: controller.signal });
       if (resp.status === 404) {
+        this.discardBody(resp);
         // Run does not exist yet — cache with the short negative TTL. Capture `now`
         // at store time so a slow fetch doesn't shave the window.
         this.storeCache(flowRunId, null, Date.now() + this.negCacheTtlMs);
-        return null;
+        // AUTHORITATIVE: svc looked and there is no such run. This is the probe
+        // signal the miss limiter exists to count.
+        return { org: null, authoritative: true };
       }
       if (!resp.ok) {
+        this.discardBody(resp);
         // OWN-4/SEC-2: distinguish 401 (HMAC / token mismatch) from other failures.
         if (resp.status === 401) {
           this.logger.warn('Run-ownership check unauthorized (token mismatch or clock skew >30s/+5s)', { status: resp.status });
         } else {
           this.logger.warn('Run-ownership check returned non-2xx', { status: resp.status });
         }
-        return null;
+        // runownership-1-2: an svc 5xx or a 401 misconfig is a gateway/svc problem.
+        // The caller still gets a fail-closed 403, but it must not be billed to
+        // their anti-probing budget. A prober cannot induce these: the only
+        // input they control is the (UUID-validated) run id, for which svc
+        // answers 404 or 200.
+        return { org: null, authoritative: false };
       }
       const body = (await resp.json()) as { organizationId?: unknown };
       const org = typeof body.organizationId === 'string' ? body.organizationId : null;
@@ -363,7 +474,8 @@ export class RunOwnershipService {
       // (svc schema drift) is treated like the 404 case — short neg TTL — so it
       // isn't pinned and self-heals once svc is fixed. Capture `now` at store time.
       this.storeCache(flowRunId, org, Date.now() + (org !== null ? this.cacheTtlMs : this.negCacheTtlMs));
-      return org;
+      // A contract-violating body is svc drift, not evidence about the caller.
+      return { org, authoritative: org !== null };
     } catch (err) {
       // Keep the logged surface minimal: never attach the token or full URL to
       // the error. NOTE: `err` is an Error instance, which KFLogger's key-based
@@ -371,9 +483,28 @@ export class RunOwnershipService {
       // objects) — so nothing credential-bearing may be attached to a logged
       // error here.
       this.logger.warn('Run-ownership check failed (fetch/parse error)', { err });
-      return null;
+      // Network error, timeout/abort, or an unparseable body — the lookup never
+      // completed, so it says nothing about the run (runownership-1-2).
+      return { org: null, authoritative: false };
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  /**
+   * runownership-1-3: release the socket on the branches that never read the body.
+   * Node's global fetch is undici, where an unconsumed Response body keeps its
+   * connection out of the pool until GC — worst on exactly the 404/non-2xx probe
+   * paths this service exists to serve. `cancel()` can reject (a stream that
+   * already errored) and throws synchronously on a locked one; neither must turn
+   * a completed lookup into a failure, so both are swallowed. Not awaited — the
+   * caller's answer does not depend on the socket being back yet.
+   */
+  private discardBody(resp: Response): void {
+    try {
+      void resp.body?.cancel().catch(() => undefined);
+    } catch {
+      // Locked/disturbed stream — nothing left to release.
     }
   }
 
