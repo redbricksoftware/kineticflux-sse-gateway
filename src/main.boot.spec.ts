@@ -1,4 +1,4 @@
-import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv, parseNumericEnv } from './bootValidation.js';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv, parseNumericEnv, validateSessionCapWithinTokenTtl } from './bootValidation.js';
 
 describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('allows any value in development', () => {
@@ -169,5 +169,61 @@ describe('requireCorsOrigins (HIGH-2)', () => {
   });
   it('returns empty list in development without throwing', () => {
     expect(requireCorsOrigins('', 'development')).toEqual([]);
+  });
+});
+
+// ── validateSessionCapWithinTokenTtl (ssefanoutser-1-4 + ssefanoutser-1-2) ──────
+// The absolute per-session cap (SSE_MAX_SESSION_MS) MUST be ≤ the access-token TTL for
+// the re-auth guarantee to hold. The gateway can only VERIFY this when the operator
+// supplies ACCESS_TOKEN_TTL_MS. ssefanoutser-1-2 closes the unset-TTL hole: a cap raised
+// beyond the shipped default with no TTL fails boot in a deployed env (fail-safe) and
+// WARNs in an explicit dev/test env — the aligned default (or any lower cap) boots clean.
+describe('validateSessionCapWithinTokenTtl (session cap ≤ access-token TTL)', () => {
+  const DEFAULT_MS = 15 * 60 * 1000; // shipped SSE_MAX_SESSION_MS default (aligned to the ~15-min token TTL)
+
+  // Case 1: TTL supplied → verify the exact bound (ssefanoutser-1-4, unchanged).
+  it('throws when the cap exceeds a supplied ACCESS_TOKEN_TTL_MS', () => {
+    expect(() => validateSessionCapWithinTokenTtl('900000', '600000', 'production')).toThrow(/SSE_MAX_SESSION_MS.*ACCESS_TOKEN_TTL_MS/);
+  });
+  it('passes when the cap is ≤ a supplied TTL (boundary inclusive), regardless of env', () => {
+    expect(() => validateSessionCapWithinTokenTtl('600000', '600000', 'production')).not.toThrow();
+    expect(() => validateSessionCapWithinTokenTtl('600000', '900000', 'development')).not.toThrow();
+  });
+
+  // Case 2: no TTL, cap within the shipped-default verifiable bound → boots clean.
+  it('boots clean when no TTL is supplied and the cap is the aligned default (deployed)', () => {
+    expect(() => validateSessionCapWithinTokenTtl(undefined, undefined, 'production')).not.toThrow();
+  });
+  it('boots clean (no warn) when no TTL is supplied and the cap is BELOW the default (deployed)', () => {
+    const warn = jest.fn<void, [message: string, context?: Record<string, unknown>]>();
+    expect(() => validateSessionCapWithinTokenTtl(String(DEFAULT_MS - 1), undefined, 'production', { warn })).not.toThrow();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  // Case 3: no TTL, cap RAISED beyond the default → fail-safe (ssefanoutser-1-2).
+  it('THROWS in a deployed env when the cap is raised beyond the default with no TTL', () => {
+    expect(() => validateSessionCapWithinTokenTtl(String(DEFAULT_MS + 1), undefined, 'production')).toThrow(/cannot be verified.*ssefanoutser-1-2/s);
+  });
+  it('THROWS for an unset/typo NODE_ENV too (isProductionLike fail-closed allowlist)', () => {
+    expect(() => validateSessionCapWithinTokenTtl('3600000', undefined, '')).toThrow(/ssefanoutser-1-2/);
+    expect(() => validateSessionCapWithinTokenTtl('3600000', undefined, 'staign')).toThrow(/ssefanoutser-1-2/);
+  });
+  it('WARNS (does not throw) in an explicit dev/test env when the cap is raised beyond the default with no TTL', () => {
+    const warn = jest.fn<void, [message: string, context?: Record<string, unknown>]>();
+    expect(() => validateSessionCapWithinTokenTtl('3600000', undefined, 'development', { warn })).not.toThrow();
+    expect(warn).toHaveBeenCalledTimes(1);
+    const call = warn.mock.calls[0];
+    expect(call[0]).toMatch(/cannot be verified.*ssefanoutser-1-2/s);
+    expect(call[1]).toMatchObject({ SSE_MAX_SESSION_MS: 3600000 });
+  });
+  it('WARNS for an explicit test env as well (jest ambient), not just development', () => {
+    const warn = jest.fn<void, [message: string, context?: Record<string, unknown>]>();
+    expect(() => validateSessionCapWithinTokenTtl('3600000', undefined, 'test', { warn })).not.toThrow();
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails boot on a malformed number like the sibling numeric envs', () => {
+    expect(() => validateSessionCapWithinTokenTtl('not-a-number', undefined, 'development')).toThrow(/SSE_MAX_SESSION_MS/);
+    expect(() => validateSessionCapWithinTokenTtl('900000', 'not-a-number', 'production')).toThrow(/ACCESS_TOKEN_TTL_MS/);
   });
 });

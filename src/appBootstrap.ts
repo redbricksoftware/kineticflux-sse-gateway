@@ -1,14 +1,18 @@
 import helmet from 'helmet';
 import type { INestApplication, NestApplicationOptions } from '@nestjs/common';
-import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv, validateSessionCapWithinTokenTtl } from './bootValidation.js';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv, validateSessionCapWithinTokenTtl, type BootWarnLogger } from './bootValidation.js';
 
 /**
  * Boot-time env validation, extracted from main.ts so the ordered validator
  * sequence has a regression net (SSE-TEST-002) — inlined in bootstrap() it had
  * zero coverage, so deleting a validate* call would ship green. Throws on the
  * first invalid/missing required var.
+ *
+ * `logger` is threaded through to the one validator that can WARN rather than throw
+ * (validateSessionCapWithinTokenTtl, in an explicit dev/test env). main.ts passes its
+ * bootstrap logger so the warning surfaces on the same channel as every other boot log.
  */
-export function validateBootEnv(env: NodeJS.ProcessEnv = process.env): void {
+export function validateBootEnv(env: NodeJS.ProcessEnv = process.env, logger?: BootWarnLogger): void {
   const nodeEnv = env.NODE_ENV;
   validateSvcInternalUrl(env.SVC_INTERNAL_URL, nodeEnv);
   validateSvcInternalToken(env.SVC_INTERNAL_TOKEN, nodeEnv);
@@ -42,11 +46,12 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env): void {
   // silent-fallback Number(...) pattern with no boot validation (redisClients.provider.ts).
   validateNumericEnv('SSE_REDIS_COMMAND_TIMEOUT_MS', env.SSE_REDIS_COMMAND_TIMEOUT_MS, 5000);
 
-  // ssefanoutser-1-4: OPT-IN cross-check — when the operator supplies the access-token
-  // TTL (ACCESS_TOKEN_TTL_MS), fail boot if the absolute SSE session cap exceeds it, so
-  // the re-auth bound (SSE-SEC-001 Part A) can't be silently raised past token expiry.
-  // No-op when ACCESS_TOKEN_TTL_MS is unset (documented residual in review-roulette/findings.md).
-  validateSessionCapWithinTokenTtl(env.SSE_MAX_SESSION_MS, env.ACCESS_TOKEN_TTL_MS);
+  // Cross-check the absolute SSE session cap against the access-token TTL (SSE-SEC-001
+  // Part A / ssefanoutser-1-4 + ssefanoutser-1-2). When ACCESS_TOKEN_TTL_MS is supplied,
+  // fail boot if the cap exceeds it. When it is unset, a cap RAISED beyond the shipped
+  // default still fails boot in a deployed env (fail-safe) / warns in dev — the aligned
+  // default (or any lower cap) boots clean with no cross-service dependency.
+  validateSessionCapWithinTokenTtl(env.SSE_MAX_SESSION_MS, env.ACCESS_TOKEN_TTL_MS, nodeEnv, logger);
 }
 
 /**

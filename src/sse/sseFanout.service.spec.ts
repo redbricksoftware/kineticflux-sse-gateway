@@ -339,13 +339,14 @@ describe('SseFanoutService', () => {
     delete process.env.SSE_PER_ORG_LIMIT;
   });
 
-  // ── ssefanoutser-1-3: 429 body reports admit()'s enforced count, not the local copy ──
-  // OrgSlotAccountingService.admit() and SseFanoutService each read SSE_PER_ORG_LIMIT via
-  // their OWN parseNumericEnv, so the two copies can diverge. The 429 body must report the
-  // limit admit() actually enforced (its returned `count`), NOT SseFanoutService's local
-  // this.perOrgLimit. Mutation-proof: perOrgLimit=50 here but admit() returns count=77.
-  it('ssefanoutser-1-3: the too_many_streams 429 body reports admit()-enforced count, not the local perOrgLimit copy', async () => {
-    process.env.SSE_PER_ORG_LIMIT = '50'; // SseFanoutService.perOrgLimit === 50
+  // ── ssefanoutser-1-3 / ssefanoutser-1-1: 429 body reports admit()'s enforced count ──
+  // OrgSlotAccountingService.admit() OWNS the per-org limit read and returns the enforced
+  // `count`; the 429 body must report THAT, never a second copy in SseFanoutService. The
+  // service's own dead `perOrgLimit` field was removed in ssefanoutser-1-1, so there is no
+  // longer any local copy that could diverge — this test pins that admit()'s count wins even
+  // when the ambient SSE_PER_ORG_LIMIT (50) differs from what admit() enforced (77).
+  it('ssefanoutser-1-3: the too_many_streams 429 body reports admit()-enforced count, not any local env copy', async () => {
+    process.env.SSE_PER_ORG_LIMIT = '50'; // ambient env differs from admit()'s enforced count below
     const deniedSlots = makeSlots({ admit: jest.fn().mockResolvedValue({ admitted: false, count: 77 }) });
     const { service: svc } = await buildService({ slots: deniedSlots });
 
@@ -353,7 +354,7 @@ describe('SseFanoutService', () => {
     await svc.subscribe('r1', 'o1', asResponse(res));
 
     expect(res.statusCode).toBe(429);
-    // Reports 77 (admit()'s enforced count) — NOT 50 (SseFanoutService's own env read).
+    // Reports 77 (admit()'s enforced count) — NOT 50 (the ambient SSE_PER_ORG_LIMIT).
     expect(res.end).toHaveBeenCalledWith(JSON.stringify({ error: 'too_many_streams', limit: 77 }));
 
     delete process.env.SSE_PER_ORG_LIMIT;
@@ -435,6 +436,42 @@ describe('SseFanoutService', () => {
     // raw body never logged
     const warns = logger.calls.filter((c) => c.level === 'warn');
     expect(JSON.stringify(warns)).not.toContain('not-json{');
+  });
+
+  // ── ssefanoutser-1-3: byteLength logs the TRUE UTF-8 byte size, not UTF-16 code units ──
+  // The unparseable-message warn logs `byteLength`. `message` is a string, so `.length`
+  // counts UTF-16 code units and UNDER-reports any multi-byte payload; the fix logs
+  // Buffer.byteLength(message). Mutation-proof: this payload's byte size (12) differs from
+  // its code-unit length (10), so reverting to `message.length` fails this assertion.
+  it('ssefanoutser-1-3: byteLength reports UTF-8 bytes (Buffer.byteLength), not string .length, for a multi-byte payload', async () => {
+    const { service: svc, subscriber: sub, logger } = await buildService();
+    const res = makeRes();
+    void svc.subscribe('run-mb', 'org-abc', asResponse(res));
+    await flush();
+
+    // Unparseable AND multi-byte: the euro sign is 1 UTF-16 code unit but 3 UTF-8 bytes.
+    const payload = 'not-json€{';
+    expect(payload.length).toBe(10); // code units (what the buggy `.length` would have logged)
+    expect(Buffer.byteLength(payload)).toBe(12); // true bytes — differs, so it discriminates the fix
+
+    sub.emit('message', 'kf:run:run-mb', payload);
+    // resolve via a follow-up valid run-finished
+    sub.emit('message', 'kf:run:run-mb', JSON.stringify({ type: 'run-finished', runId: 'run-mb' }));
+    await flush();
+
+    expect(logger.calls).toContainEqual(
+      expect.objectContaining({
+        level: 'warn',
+        message: 'Unparseable SSE message (dispatcher)',
+        meta: expect.objectContaining({
+          channel: 'kf:run:run-mb',
+          byteLength: Buffer.byteLength(payload), // 12 (bytes) — NOT payload.length (10 code units)
+        }) as unknown,
+      }),
+    );
+    // still size-not-content: the raw payload never appears in the log
+    const warns = logger.calls.filter((c) => c.level === 'warn');
+    expect(JSON.stringify(warns)).not.toContain('not-json');
   });
 
   // ── SSE-1: multi-viewer regression ───────────────────────────────────────────

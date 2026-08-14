@@ -46,7 +46,12 @@ interface ConnEntry {
 
 @Injectable()
 export class SseFanoutService implements OnModuleInit {
-  private readonly perOrgLimit = parseNumericEnv('SSE_PER_ORG_LIMIT', 50);
+  // NOTE: this service does NOT hold its own SSE_PER_ORG_LIMIT copy. The per-org
+  // admission decision AND the 429-body count are owned SOLELY by
+  // OrgSlotAccountingService.admit() (which reads SSE_PER_ORG_LIMIT and returns the
+  // enforced `count`). A prior local `perOrgLimit` field here was dead — read
+  // nowhere — and a second env copy that could silently diverge from admit()'s; it
+  // was removed (2026-08-14-ssefanoutser-1-1). See the 429 branch in subscribe().
   // SECURITY/RELIABILITY (audit HIGH: dead-connection reaping). A SSE comment
   // heartbeat keeps reverse-proxies from closing idle connections and lets the
   // client detect a dead stream; the idle timeout reclaims a per-org slot when
@@ -96,7 +101,11 @@ export class SseFanoutService implements OnModuleInit {
       try {
         parsed = JSON.parse(message) as { type?: unknown; runId?: unknown };
       } catch {
-        this.logger.warn('Unparseable SSE message (dispatcher)', { channel: ch, byteLength: message.length });
+        // Log the SIZE of the unparseable payload, never its content. `message` is a
+        // string, so `.length` counts UTF-16 code units (NOT bytes) and under-reports
+        // any multi-byte payload; Buffer.byteLength gives the true UTF-8 byte size, so
+        // the `byteLength` key stays honest (2026-08-14-ssefanoutser-1-3).
+        this.logger.warn('Unparseable SSE message (dispatcher)', { channel: ch, byteLength: Buffer.byteLength(message) });
         return;
       }
 

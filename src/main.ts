@@ -7,16 +7,18 @@ import { validateNumericEnv } from './bootValidation.js';
 import { SERVICE_NAME } from './constants.js';
 
 async function bootstrap(): Promise<void> {
+  // Separate bootstrap logger — needed before the DI graph is up; the module provides
+  // another for injection. Created FIRST so validateBootEnv can route its one WARN path
+  // (session-cap-vs-TTL in dev/test) through the same channel as every other boot log.
+  const logger = new KFLogger({ service: SERVICE_NAME });
+
   // Ordered, unit-tested boot-env validation (SSE-TEST-002).
-  validateBootEnv();
+  validateBootEnv(process.env, logger);
 
   // SSE-QUAL-008/SSE-BUG-010: validate the listen port through the same helper as
   // every other numeric env so a typo (e.g. SSE_GATEWAY_PORT=33o3) fails boot
   // rather than silently falling back to :3003.
   const port = validateNumericEnv('SSE_GATEWAY_PORT', process.env.SSE_GATEWAY_PORT, 3003);
-
-  // Separate bootstrap logger — needed before the DI graph is up; the module provides another for injection.
-  const logger = new KFLogger({ service: SERVICE_NAME });
 
   // nestFactoryOptions() carries forceCloseConnections (SSE-PERF-003) so SIGTERM
   // does not hang on open SSE streams.

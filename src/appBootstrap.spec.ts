@@ -142,12 +142,13 @@ describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
     ).toThrow(/SSE_SUBSCRIBE_TIMEOUT_MS/);
   });
 
-  // ── 2026-08-07-ssefanoutser-1-4: opt-in session-cap ≤ access-token-TTL cross-check ──
+  // ── session-cap ≤ access-token-TTL cross-check (ssefanoutser-1-4 + ssefanoutser-1-2) ──
   // The absolute per-session cap (SSE_MAX_SESSION_MS) MUST be ≤ the access-token TTL for
   // the re-auth guarantee to hold, but the gateway never reads the TTL (JWT_ACCESS_EXPIRES_IN
-  // is svc's env). This OPT-IN check fails boot when the operator supplies ACCESS_TOKEN_TTL_MS
-  // and the cap exceeds it; when the env is absent, behavior is unchanged (can't check what
-  // the gateway isn't given). The unenforced-by-default residual is tracked in review-roulette/findings.md.
+  // is svc's env). When ACCESS_TOKEN_TTL_MS is supplied, the cap exceeding it fails boot.
+  // ssefanoutser-1-2 closes the unset-TTL hole: in a DEPLOYED env (prodBase below), a cap
+  // RAISED beyond the shipped default with no TTL now fails boot too (fail-safe) instead of
+  // silently booting green; the aligned default (or any lower cap) still boots clean.
   const prodBase = {
     NODE_ENV: 'production',
     SVC_INTERNAL_URL: 'https://svc.internal:3000',
@@ -170,10 +171,20 @@ describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
     expect(() => validateBootEnv({ ...prodBase, ACCESS_TOKEN_TTL_MS: '600000' })).toThrow(/SSE_MAX_SESSION_MS/);
   });
 
-  it('boots when ACCESS_TOKEN_TTL_MS is absent even with a very large SSE_MAX_SESSION_MS (opt-in, unchanged default)', () => {
-    // No TTL supplied → nothing to check against; the cap is left as-is (must NOT become a
-    // hard cross-service dependency).
-    expect(() => validateBootEnv({ ...prodBase, SSE_MAX_SESSION_MS: '3600000' })).not.toThrow();
+  it('fails boot in a deployed env when ACCESS_TOKEN_TTL_MS is absent and SSE_MAX_SESSION_MS is RAISED beyond the default (ssefanoutser-1-2)', () => {
+    // production (deployed) + cap raised to 1h with no TTL → the cap-≤-TTL invariant cannot
+    // be verified, so it fails boot fail-safe instead of the old silent green.
+    expect(() => validateBootEnv({ ...prodBase, SSE_MAX_SESSION_MS: '3600000' })).toThrow(/SSE_MAX_SESSION_MS/);
+  });
+
+  it('boots when ACCESS_TOKEN_TTL_MS is absent and SSE_MAX_SESSION_MS is the aligned default (no cross-service dependency)', () => {
+    // The shipped default (unset) is within the verifiable bound → zero-config boot, no TTL needed.
+    expect(() => validateBootEnv({ ...prodBase })).not.toThrow();
+  });
+
+  it('boots when ACCESS_TOKEN_TTL_MS is absent and SSE_MAX_SESSION_MS is set BELOW the default (strictly safer)', () => {
+    // A lower cap can only ever be ≤ the TTL the default already satisfies → boots clean.
+    expect(() => validateBootEnv({ ...prodBase, SSE_MAX_SESSION_MS: '600000' })).not.toThrow();
   });
 
   it('boots when ACCESS_TOKEN_TTL_MS is set and SSE_MAX_SESSION_MS is within it (present-and-satisfied)', () => {

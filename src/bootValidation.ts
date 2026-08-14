@@ -1,5 +1,25 @@
 import { assertPublicUrlSync } from '@kineticflux/shared-dto/network';
 import { isProductionLike } from '@kineticflux/shared-dto/env/isProductionLike';
+import { KFLogger } from '@kineticflux/logger';
+import { SERVICE_NAME } from './constants.js';
+
+/**
+ * Minimal boot-time warn sink. The boot-env validators run BEFORE the Nest DI graph
+ * exists (main.ts calls validateBootEnv() first), so the one path that WARNs rather
+ * than throws is handed a logger explicitly (or lazily builds a standalone KFLogger).
+ * Kept structural so a test can inject a mock and assert the warning was emitted.
+ */
+export interface BootWarnLogger {
+  warn(message: string, context?: Record<string, unknown>): void;
+}
+
+/**
+ * Shipped default for SSE_MAX_SESSION_MS (mirrors SseFanoutService.maxSessionMs's
+ * default). It is the ONE value known to align with the ~15-min access-token TTL, so
+ * it doubles as the "verifiable bound" the opt-out session-cap check compares against
+ * when no ACCESS_TOKEN_TTL_MS is supplied (see validateSessionCapWithinTokenTtl).
+ */
+const DEFAULT_MAX_SESSION_MS = 15 * 60 * 1000;
 
 /**
  * Secret-quality bar shared with svc (svc/src/auth/services/authStartupAssertions.ts).
@@ -125,32 +145,63 @@ export function parseNumericEnv(name: string, defaultVal: number): number {
 }
 
 /**
- * ssefanoutser-1-4: OPT-IN cross-check that the absolute per-session SSE cap does
- * not exceed the access-token TTL.
+ * Cross-check that the absolute per-session SSE cap (SSE_MAX_SESSION_MS) does not
+ * exceed the access-token TTL.
  *
  * SseFanoutService's `SSE_MAX_SESSION_MS` closes a stream (forcing the EventSource
  * to reconnect through the full auth + run-ownership guard with a fresh token) to
  * bound how long a revoked/expired principal can keep a live stream. That bound
  * only holds while the cap is <= the access-token TTL — but the gateway never reads
  * the TTL (`JWT_ACCESS_EXPIRES_IN` is svc's env; the gateway only VERIFIES tokens,
- * it never issues them), so the invariant cannot be enforced unconditionally.
+ * it never issues them), so the exact invariant cannot be enforced unconditionally.
  *
- * This makes it enforceable WHEN the operator opts in by supplying the access-token
- * TTL (in ms) via `ACCESS_TOKEN_TTL_MS`: a `SSE_MAX_SESSION_MS` that exceeds it
- * FAILS BOOT (fail-closed — matching every other guard in this file and svc's
- * "refuses to boot if CORS unset" precedent). When `ACCESS_TOKEN_TTL_MS` is absent
- * the cap is left unchanged — we cannot check a bound we are not given, and this must
- * NOT become a hard cross-service dependency. Both values reuse `validateNumericEnv`
- * so a malformed number fails boot with the same message shape as the sibling envs.
- * The residual (unenforced by default) is tracked in meta/review-roulette/findings.md.
+ * THREE cases:
+ *  1. ACCESS_TOKEN_TTL_MS supplied → verify the EXACT invariant: a cap that exceeds
+ *     it FAILS BOOT (fail-closed, matching every other guard here — ssefanoutser-1-4).
+ *  2. ACCESS_TOKEN_TTL_MS absent AND the cap is at/below the shipped default
+ *     (DEFAULT_MAX_SESSION_MS, known to align to the ~15-min access-token TTL) →
+ *     within the verifiable bound → boot clean. This keeps the aligned default (and
+ *     any LOWER, strictly-safer cap) a zero-config, no-cross-service-dependency path.
+ *  3. ACCESS_TOKEN_TTL_MS absent AND the cap is RAISED beyond the default → the
+ *     cap-<=-TTL invariant CANNOT be verified. This is an auth-staleness control, so
+ *     fail-safe (2026-08-14-ssefanoutser-1-2): in a DEPLOYED env (isProductionLike —
+ *     production/staging, and, fail-closed, unset/typo NODE_ENV) FAIL BOOT; in an
+ *     explicit development/test env WARN loudly and continue (so local dev, which
+ *     ships NODE_ENV=development and never sets the svc-side TTL, is never blocked).
+ *
+ * Previously case 3 silently early-returned, so raising the cap without setting the
+ * TTL booted green with the invariant unenforced — the hole this closes. The gateway
+ * still takes on NO hard cross-service dependency: leaving SSE_MAX_SESSION_MS at (or
+ * below) its default needs no ACCESS_TOKEN_TTL_MS anywhere; only RAISING it beyond the
+ * known-safe default in a deployed env now requires proving it stays within the TTL.
+ * Both numeric values reuse `validateNumericEnv` so a malformed number fails boot with
+ * the same message shape as the sibling envs.
  */
-export function validateSessionCapWithinTokenTtl(maxSessionRaw: string | undefined, tokenTtlRaw: string | undefined): void {
-  if (tokenTtlRaw === undefined || tokenTtlRaw === '') return; // opt-in: nothing supplied → nothing to check
-  const tokenTtlMs = validateNumericEnv('ACCESS_TOKEN_TTL_MS', tokenTtlRaw, 0);
-  const maxSessionMs = validateNumericEnv('SSE_MAX_SESSION_MS', maxSessionRaw, 15 * 60 * 1000);
-  if (maxSessionMs > tokenTtlMs) {
-    throw new Error(`SSE_MAX_SESSION_MS (${maxSessionMs}) must be <= ACCESS_TOKEN_TTL_MS (${tokenTtlMs}): a session cap larger than the access-token TTL lets a revoked/expired principal keep a live SSE stream past token expiry (ssefanoutser-1-4).`);
+export function validateSessionCapWithinTokenTtl(maxSessionRaw: string | undefined, tokenTtlRaw: string | undefined, nodeEnv: string | undefined = process.env.NODE_ENV, logger?: BootWarnLogger): void {
+  const maxSessionMs = validateNumericEnv('SSE_MAX_SESSION_MS', maxSessionRaw, DEFAULT_MAX_SESSION_MS);
+
+  // Case 1: operator supplied the TTL → verify the exact bound.
+  if (tokenTtlRaw !== undefined && tokenTtlRaw !== '') {
+    const tokenTtlMs = validateNumericEnv('ACCESS_TOKEN_TTL_MS', tokenTtlRaw, 0);
+    if (maxSessionMs > tokenTtlMs) {
+      throw new Error(`SSE_MAX_SESSION_MS (${maxSessionMs}) must be <= ACCESS_TOKEN_TTL_MS (${tokenTtlMs}): a session cap larger than the access-token TTL lets a revoked/expired principal keep a live SSE stream past token expiry (ssefanoutser-1-4).`);
+    }
+    return;
   }
+
+  // Case 2: no TTL, cap within the shipped-default verifiable bound → nothing to flag.
+  if (maxSessionMs <= DEFAULT_MAX_SESSION_MS) return;
+
+  // Case 3: no TTL, cap raised beyond the verifiable bound → cannot confirm cap <= TTL.
+  const message = `SSE_MAX_SESSION_MS (${maxSessionMs}) is raised above the shipped default (${DEFAULT_MAX_SESSION_MS}) but ACCESS_TOKEN_TTL_MS is unset, so the cap-<=-access-token-TTL invariant cannot be verified. A cap larger than the access-token TTL lets a revoked/expired principal keep a live SSE stream past token expiry. Set ACCESS_TOKEN_TTL_MS to svc's access-token TTL (ms) to enable the check (ssefanoutser-1-2).`;
+  if (isProductionLike(nodeEnv)) {
+    throw new Error(message);
+  }
+  // Explicit development/test only: warn loudly, do not block local dev.
+  (logger ?? new KFLogger({ service: SERVICE_NAME })).warn(message, {
+    SSE_MAX_SESSION_MS: maxSessionMs,
+    defaultMaxSessionMs: DEFAULT_MAX_SESSION_MS,
+  });
 }
 
 /**
