@@ -1,4 +1,5 @@
-import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv, parseNumericEnv, validateSessionCapWithinTokenTtl } from './bootValidation.js';
+import { isProductionLike } from '@kineticflux/shared-dto/env/isProductionLike';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv, parseNumericEnv, validateSessionCapWithinTokenTtl, isDevelopmentEnv, DEFAULT_MAX_SESSION_MS } from './bootValidation.js';
 
 describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('allows any value in development', () => {
@@ -23,6 +24,17 @@ describe('validateSvcInternalUrl (HIGH-3)', () => {
   });
   it('rejects a path-bearing url in production (SSE-QUAL-004: origin only)', () => {
     expect(() => validateSvcInternalUrl('https://svc.svc.cluster.local:3000/api', 'production')).toThrow(/origin only|path/i);
+  });
+  // bootvalidati-1-1: origin-only must also reject a query or fragment — their
+  // pathname is still '/', so a pathname-only check let them boot green.
+  it('rejects a query-bearing url in production (bootvalidati-1-1: origin only, no query)', () => {
+    expect(() => validateSvcInternalUrl('https://svc.svc.cluster.local:3000/?x=1', 'production')).toThrow(/origin only|query|path/i);
+  });
+  it('rejects a fragment-bearing url in production (bootvalidati-1-1: origin only, no fragment)', () => {
+    expect(() => validateSvcInternalUrl('https://svc.svc.cluster.local:3000/#frag', 'production')).toThrow(/origin only|fragment|path/i);
+  });
+  it('still allows a bare origin (no path/query/fragment) in production (bootvalidati-1-1 negative control)', () => {
+    expect(() => validateSvcInternalUrl('https://svc.svc.cluster.local:3000', 'production')).not.toThrow();
   });
 });
 
@@ -225,5 +237,81 @@ describe('validateSessionCapWithinTokenTtl (session cap ≤ access-token TTL)', 
   it('fails boot on a malformed number like the sibling numeric envs', () => {
     expect(() => validateSessionCapWithinTokenTtl('not-a-number', undefined, 'development')).toThrow(/SSE_MAX_SESSION_MS/);
     expect(() => validateSessionCapWithinTokenTtl('900000', 'not-a-number', 'production')).toThrow(/ACCESS_TOKEN_TTL_MS/);
+  });
+});
+
+// ── DEFAULT_MAX_SESSION_MS (bootvalidati-1-2: one source of truth for the 15-min cap) ──
+// The 15-min default was copied at three sites (the runtime cap in SseFanoutService,
+// the boot numeric-env default in appBootstrap, and the TTL cross-check here). The boot
+// cross-check only stayed accurate while its copy equalled the runtime cap's copy. One
+// exported constant now feeds all three, tying the boot invariant to the value it protects.
+describe('DEFAULT_MAX_SESSION_MS (bootvalidati-1-2: single source for the shipped 15-min SSE cap)', () => {
+  it('is the shipped 15-minute default', () => {
+    expect(DEFAULT_MAX_SESSION_MS).toBe(15 * 60 * 1000);
+  });
+
+  it('is the effective cap the boot TTL cross-check compares against when SSE_MAX_SESSION_MS is unset', () => {
+    // A TTL one ms UNDER the shared default must fail boot — proving the cross-check's
+    // default cap is DEFAULT_MAX_SESSION_MS itself (so the constant flows into the invariant).
+    expect(() => validateSessionCapWithinTokenTtl(undefined, String(DEFAULT_MAX_SESSION_MS - 1), 'production')).toThrow(/SSE_MAX_SESSION_MS.*ACCESS_TOKEN_TTL_MS/);
+    // A TTL exactly EQUAL to the shared default is within the (inclusive) bound → boots.
+    expect(() => validateSessionCapWithinTokenTtl(undefined, String(DEFAULT_MAX_SESSION_MS), 'production')).not.toThrow();
+  });
+});
+
+// ── isDevelopmentEnv normalized dev gate (bootvalidati-1-3) ─────────────────────────
+// The dev-bypass gates used a raw `=== 'development'`, so a mis-cased or padded local
+// NODE_ENV ('Development', ' development ') skipped the bypass and demanded the full
+// production posture at a local boot. isDevelopmentEnv normalizes the same way
+// isProductionLike does (trim + lowercase), and the two never contradict.
+describe('isDevelopmentEnv (bootvalidati-1-3: normalized dev-env check)', () => {
+  it('detects development regardless of case or surrounding whitespace', () => {
+    expect(isDevelopmentEnv('development')).toBe(true);
+    expect(isDevelopmentEnv('Development')).toBe(true);
+    expect(isDevelopmentEnv(' development ')).toBe(true);
+    expect(isDevelopmentEnv('DEVELOPMENT')).toBe(true);
+  });
+
+  it('is false for unset/empty/test/staging/production/typo (fail-safe → prod checks enforced)', () => {
+    expect(isDevelopmentEnv(undefined)).toBe(false);
+    expect(isDevelopmentEnv('')).toBe(false);
+    expect(isDevelopmentEnv('test')).toBe(false);
+    expect(isDevelopmentEnv('staging')).toBe(false);
+    expect(isDevelopmentEnv('production')).toBe(false);
+    expect(isDevelopmentEnv('developmnt')).toBe(false); // typo
+  });
+
+  // Consistency guard: a value must never be BOTH dev-bypass here AND production-like
+  // in isProductionLike — otherwise the two would send the same NODE_ENV down
+  // contradictory security paths.
+  it('never contradicts isProductionLike', () => {
+    for (const v of ['development', 'Development', ' development ', 'DEVELOPMENT', 'test', 'staging', 'production', '', 'typo', undefined]) {
+      expect(isDevelopmentEnv(v) && isProductionLike(v)).toBe(false);
+    }
+  });
+
+  // Each dev-bypass gate now honors the normalized check: mis-cased dev bypasses.
+  it('validateSvcInternalUrl bypasses for a mis-cased/padded development env', () => {
+    expect(() => validateSvcInternalUrl(undefined, 'Development')).not.toThrow();
+    expect(() => validateSvcInternalUrl(undefined, ' development ')).not.toThrow();
+  });
+  it('validateJwtAccessSecret bypasses (no secret required) for a mis-cased development env', () => {
+    expect(() => validateJwtAccessSecret(undefined, 'Development')).not.toThrow();
+  });
+  it('validateSvcInternalToken bypasses for a mis-cased development env', () => {
+    expect(() => validateSvcInternalToken(undefined, ' DEVELOPMENT ')).not.toThrow();
+  });
+  it('requireCorsOrigins bypasses (no throw, empty list) for a mis-cased development env', () => {
+    expect(requireCorsOrigins('', 'Development')).toEqual([]);
+  });
+
+  // Fail-safe direction preserved: anything NOT normalized-'development' still enforces
+  // the production checks — production, staging, a typo, and unset alike.
+  it('still enforces the production checks for production/staging/typo/unset', () => {
+    expect(() => validateSvcInternalUrl(undefined, 'production')).toThrow(/required/i);
+    expect(() => validateSvcInternalUrl(undefined, 'Producton')).toThrow(/required/i); // typo enforces
+    expect(() => validateJwtAccessSecret(undefined, 'staging')).toThrow(/JWT_ACCESS_SECRET/);
+    expect(() => validateSvcInternalToken(undefined, 'prod')).toThrow(/SVC_INTERNAL_TOKEN/);
+    expect(() => requireCorsOrigins('', 'staging')).toThrow(/CORS_ALLOWED_ORIGINS/);
   });
 });

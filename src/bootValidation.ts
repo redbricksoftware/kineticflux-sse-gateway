@@ -14,12 +14,40 @@ export interface BootWarnLogger {
 }
 
 /**
- * Shipped default for SSE_MAX_SESSION_MS (mirrors SseFanoutService.maxSessionMs's
- * default). It is the ONE value known to align with the ~15-min access-token TTL, so
- * it doubles as the "verifiable bound" the opt-out session-cap check compares against
- * when no ACCESS_TOKEN_TTL_MS is supplied (see validateSessionCapWithinTokenTtl).
+ * The ONE shipped default for SSE_MAX_SESSION_MS — imported by every site that needs
+ * it so the boot invariant stays tied to the exact value it protects (bootvalidati-1-2):
+ *   - SseFanoutService.maxSessionMs — the ACTUAL runtime cap.
+ *   - validateBootEnv's SSE_MAX_SESSION_MS numeric-env default (appBootstrap.ts).
+ *   - validateSessionCapWithinTokenTtl below — the cross-check's effective cap when no
+ *     SSE_MAX_SESSION_MS is set.
+ * Previously this literal was copied at all three sites, so the TTL cross-check only
+ * stayed accurate while its copy happened to equal the runtime cap's copy.
+ *
+ * It is the one value known to align with the ~15-min access-token TTL, so it also
+ * doubles as the "verifiable bound" the session-cap check compares against when no
+ * ACCESS_TOKEN_TTL_MS is supplied.
  */
-const DEFAULT_MAX_SESSION_MS = 15 * 60 * 1000;
+export const DEFAULT_MAX_SESSION_MS = 15 * 60 * 1000;
+
+/**
+ * Normalized "is this an explicit development env?" check (bootvalidati-1-3).
+ *
+ * The dev-bypass gates below (SVC_INTERNAL_URL / JWT_ACCESS_SECRET / SVC_INTERNAL_TOKEN
+ * / CORS_ALLOWED_ORIGINS) must treat a mis-cased or padded local `NODE_ENV`
+ * ('Development', ' development ') the same as 'development', matching how shared-dto's
+ * isProductionLike() normalizes (`.trim().toLowerCase()`). A raw `=== 'development'`
+ * made those values skip the bypass and demand the full production posture at a local
+ * boot (e.g. an HTTPS SVC_INTERNAL_URL).
+ *
+ * Fail-SAFE and consistent with isProductionLike: ONLY a value normalizing to exactly
+ * 'development' bypasses; everything else (unset, empty, 'test', 'staging',
+ * 'production', any typo) returns false → the prod checks stay enforced. Because
+ * isProductionLike's allowlist is {development, test}, no value is ever both
+ * dev-bypass here AND production-like there.
+ */
+export function isDevelopmentEnv(nodeEnv: string | undefined): boolean {
+  return nodeEnv?.trim().toLowerCase() === 'development';
+}
 
 /**
  * Secret-quality bar shared with svc (svc/src/auth/services/authStartupAssertions.ts).
@@ -41,19 +69,23 @@ const MIN_JWT_SECRET_LENGTH = 32;
  * so RFC-1918 hostnames pass). Local dev keeps `http://localhost`.
  *
  * SSE-QUAL-004: also enforce the path-less (origin-only) constraint at boot.
- * RunOwnershipService.getRunOrg fails closed on any SVC_INTERNAL_URL whose
- * pathname !== '/' (a path would be discarded when the ownership path is joined),
- * so a path-bearing value would otherwise boot green and then 403 every single
+ * RunOwnershipService.getRunOrg fails closed on any SVC_INTERNAL_URL that carries a
+ * path, query, or fragment (all discarded when the ownership path is joined onto the
+ * origin), so such a value would otherwise boot green and then 403 every single
  * subscription. Fail loudly at boot like every other misconfig instead; the
  * request-time check stays as defense-in-depth.
  */
 export function validateSvcInternalUrl(rawUrl: string | undefined, nodeEnv = process.env.NODE_ENV): void {
-  if (nodeEnv === 'development') return; // local dev keeps http://localhost
+  if (isDevelopmentEnv(nodeEnv)) return; // local dev keeps http://localhost
   if (!rawUrl) throw new Error('SVC_INTERNAL_URL is required outside development');
   assertPublicUrlSync(rawUrl, 'SVC_INTERNAL_URL', { allowedSchemes: new Set(['https:']) });
   // assertPublicUrlSync already parsed+validated the URL, so this cannot throw.
-  if (new URL(rawUrl).pathname !== '/') {
-    throw new Error('SVC_INTERNAL_URL must be an origin with no path component (origin only)');
+  // Origin-only means no path AND no query/fragment: `…/?x=1` and `…/#frag` keep
+  // pathname === '/', so checking pathname alone let them boot green despite the
+  // "origin only" contract (bootvalidati-1-1). Reject a non-empty search or hash too.
+  const parsed = new URL(rawUrl);
+  if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
+    throw new Error('SVC_INTERNAL_URL must be an origin only, with no path, query, or fragment');
   }
 }
 
@@ -80,7 +112,7 @@ export function validateSvcInternalUrl(rawUrl: string | undefined, nodeEnv = pro
  * every other boot secret, so this only completes that posture.
  */
 export function validateJwtAccessSecret(secret: string | undefined, nodeEnv = process.env.NODE_ENV): void {
-  if (nodeEnv === 'development') return;
+  if (isDevelopmentEnv(nodeEnv)) return;
   if (!secret) throw new Error('JWT_ACCESS_SECRET is required outside development');
   if (!isProductionLike(nodeEnv)) return;
   if (KNOWN_BAD_JWT_LITERALS.has(secret)) {
@@ -100,7 +132,7 @@ export function validateJwtAccessSecret(secret: string | undefined, nodeEnv = pr
  * than silently break streaming. Local dev may run without it.
  */
 export function validateSvcInternalToken(token: string | undefined, nodeEnv = process.env.NODE_ENV): void {
-  if (nodeEnv === 'development') return;
+  if (isDevelopmentEnv(nodeEnv)) return;
   if (!token || token.trim().length === 0) {
     throw new Error('SVC_INTERNAL_TOKEN is required outside development (run-ownership check)');
   }
@@ -213,7 +245,7 @@ export function requireCorsOrigins(raw: string | undefined, nodeEnv = process.en
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  if (nodeEnv !== 'development' && origins.length === 0) {
+  if (!isDevelopmentEnv(nodeEnv) && origins.length === 0) {
     throw new Error('CORS_ALLOWED_ORIGINS must be set outside development');
   }
   return origins;

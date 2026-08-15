@@ -18,6 +18,15 @@ describe('buildJwtModuleOptions (SSE-TEST-001)', () => {
     expect(buildJwtModuleOptions('development', undefined)).toMatchObject({ secret: 'dev-access-secret' });
   });
 
+  // bootvalidati-1-3: the dev-secret fallback uses the normalized isDevelopmentEnv, so a
+  // mis-cased/padded local NODE_ENV — which validateJwtAccessSecret also bypasses — takes
+  // the dev fallback here too, instead of leaving the module with `secret: undefined`
+  // (which would fail every token verification at a mis-cased local boot).
+  it('falls back to the dev secret for a mis-cased/padded development env too', () => {
+    expect(buildJwtModuleOptions('Development', undefined)).toMatchObject({ secret: 'dev-access-secret' });
+    expect(buildJwtModuleOptions(' development ', undefined)).toMatchObject({ secret: 'dev-access-secret' });
+  });
+
   it('leaves the secret undefined outside development when JWT_ACCESS_SECRET is unset', () => {
     // prod/staging never fall back to the well-known dev literal — boot validation
     // (validateJwtAccessSecret) has already thrown before this is reached.

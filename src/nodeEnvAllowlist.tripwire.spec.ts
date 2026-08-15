@@ -61,8 +61,9 @@ describe('shared-dto NODE_ENV allowlist (tripwire for the gateway JWT secret bar
     for (const nodeEnv of NON_PRODUCTION_NODE_ENVS) {
       expect(isProductionLike(nodeEnv)).toBe(false);
       // A weak secret is tolerated for every allowlisted value. 'development'
-      // reaches this outcome through validateJwtAccessSecret's own earlier raw
-      // check and 'test' through isProductionLike; both must stay permissive.
+      // reaches this outcome through validateJwtAccessSecret's own earlier
+      // (normalized, isDevelopmentEnv) development-env check and 'test' through
+      // isProductionLike; both must stay permissive.
       expect(() => validateJwtAccessSecret('short', nodeEnv)).not.toThrow();
     }
   });

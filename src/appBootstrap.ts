@@ -1,6 +1,6 @@
 import helmet from 'helmet';
 import type { INestApplication, NestApplicationOptions } from '@nestjs/common';
-import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv, validateSessionCapWithinTokenTtl, type BootWarnLogger } from './bootValidation.js';
+import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv, validateSessionCapWithinTokenTtl, isDevelopmentEnv, DEFAULT_MAX_SESSION_MS, type BootWarnLogger } from './bootValidation.js';
 
 /**
  * Boot-time env validation, extracted from main.ts so the ordered validator
@@ -25,7 +25,7 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env, logger?: B
   validateNumericEnv('SSE_IDLE_TIMEOUT_MS', env.SSE_IDLE_TIMEOUT_MS, 600_000);
   // SSE-SEC-001 Part A: absolute SSE session cap (bounds revoked-token staleness).
   // MUST be <= the access-token TTL; a typo fails boot like the sibling tuning envs.
-  validateNumericEnv('SSE_MAX_SESSION_MS', env.SSE_MAX_SESSION_MS, 15 * 60 * 1000);
+  validateNumericEnv('SSE_MAX_SESSION_MS', env.SSE_MAX_SESSION_MS, DEFAULT_MAX_SESSION_MS);
   // SSE-BUG-002 part 2: deadline on the first-writer Redis SUBSCRIBE. Keep it well
   // below SSE_IDLE_TIMEOUT_MS — it exists to convert a wedged subscriber into the
   // fail-fast long before the idle reaper would notice.
@@ -79,7 +79,7 @@ export function configureApp(app: INestApplication, env: NodeJS.ProcessEnv = pro
   // a no-op for its content types; HSTS is managed at the TLS-terminating edge.
   app.use(helmet());
 
-  const isDev = env.NODE_ENV === 'development';
+  const isDev = isDevelopmentEnv(env.NODE_ENV);
   // Throws in non-dev when CORS_ALLOWED_ORIGINS is unset (fail boot before listen).
   const origins = requireCorsOrigins(env.CORS_ALLOWED_ORIGINS, env.NODE_ENV);
   // Strict allowlist in non-dev; no '*' reflection. The gateway authenticates

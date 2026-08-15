@@ -33,6 +33,15 @@ describe('configureApp (SSE-TEST-002: helmet + strict CORS allowlist)', () => {
     expect(app.enableCors).toHaveBeenCalledWith({ origin: true });
   });
 
+  // bootvalidati-1-3: a mis-cased/padded dev NODE_ENV takes the SAME dev CORS path
+  // (reflect + no CORS_ALLOWED_ORIGINS requirement) as 'development', via the shared
+  // normalized isDevelopmentEnv check that requireCorsOrigins + isDev now both use.
+  it('reflects any origin (origin:true) for a mis-cased/padded development env too', () => {
+    const app = stub();
+    configureApp(app as unknown as INestApplication, { NODE_ENV: ' Development ' });
+    expect(app.enableCors).toHaveBeenCalledWith({ origin: true });
+  });
+
   it('throws (fails boot) when CORS_ALLOWED_ORIGINS is missing outside development', () => {
     const app = stub();
     expect(() => configureApp(app as unknown as INestApplication, { NODE_ENV: 'production' })).toThrow(/CORS_ALLOWED_ORIGINS/);

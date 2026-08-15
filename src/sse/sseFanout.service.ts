@@ -5,7 +5,7 @@ import type { Redis } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
 import { runEventsChannel, RUN_FINISHED_EVENT_TYPE } from '../constants.js';
 import { SUBSCRIBER_REDIS } from '../redis/tokens.js';
-import { parseNumericEnv } from '../bootValidation.js';
+import { parseNumericEnv, DEFAULT_MAX_SESSION_MS } from '../bootValidation.js';
 import { OrgSlotAccountingService } from './orgSlotAccounting.service.js';
 
 /**
@@ -67,7 +67,7 @@ export class SseFanoutService implements OnModuleInit {
   // revoked/expired principal can keep a live stream. MUST be <= the access-token
   // TTL (JWT_ACCESS_EXPIRES_IN) for that re-auth guarantee to hold; default aligns
   // to the ~15-min access-token TTL.
-  private readonly maxSessionMs = parseNumericEnv('SSE_MAX_SESSION_MS', 15 * 60 * 1000);
+  private readonly maxSessionMs = parseNumericEnv('SSE_MAX_SESSION_MS', DEFAULT_MAX_SESSION_MS);
   // SSE-BUG-002 part 2: hard deadline on the first-writer SUBSCRIBE — see
   // subscribeWithDeadline(). Generous enough to ride out a normal ioredis reconnect
   // backoff, but orders of magnitude under the idle window so a wedged subscriber is
