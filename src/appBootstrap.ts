@@ -51,6 +51,9 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env, logger?: B
   validateNumericEnv('SSE_REDIS_COMMAND_TIMEOUT_MS', env.SSE_REDIS_COMMAND_TIMEOUT_MS, 5000);
   // RES-SSE-3: timeout for /ready's svc-reachability probe (health.controller.ts).
   validateNumericEnv('SVC_HEALTH_TIMEOUT_MS', env.SVC_HEALTH_TIMEOUT_MS, 1500);
+  // RES-SSE-4a: bounded grace window for the SIGTERM drain (sseFanout.service.ts
+  // beforeApplicationShutdown).
+  validateNumericEnv('SHUTDOWN_DRAIN_MS', env.SHUTDOWN_DRAIN_MS, 4000);
 
   // Cross-check the absolute SSE session cap against the access-token TTL (SSE-SEC-001
   // Part A / ssefanoutser-1-4 + ssefanoutser-1-2). When ACCESS_TOKEN_TTL_MS is supplied,

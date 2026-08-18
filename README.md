@@ -41,6 +41,7 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `SSE_SUBSCRIBE_TIMEOUT_MS` | no | `10000` | Deadline on the first-writer Redis `SUBSCRIBE` (ms). The subscriber client runs with `maxRetriesPerRequest: null` and no `commandTimeout` so a long-lived subscription survives reconnects, which also means a `SUBSCRIBE` into a wedged connection can pend forever. At this deadline the subscribe is abandoned and every writer on the channel is failed fast, so each `EventSource` reconnects and re-elects a fresh first-writer. **Keep it well under `SSE_IDLE_TIMEOUT_MS`** — otherwise viewers sit on a heartbeating but event-dead stream until the idle reaper notices (SSE-BUG-002 part 2) |
 | `SVC_INTERNAL_TIMEOUT_MS` | no | `5000` | Run-ownership fetch timeout (ms) |
 | `SVC_HEALTH_TIMEOUT_MS` | no | `1500` | Timeout (ms) for `/ready`'s svc-reachability probe (`GET SVC_INTERNAL_URL/health` — svc's public liveness endpoint, RES-SSE-3) |
+| `SHUTDOWN_DRAIN_MS` | no | `4000` | Bounded grace window (ms) `beforeApplicationShutdown` waits for open SSE streams to close naturally after the `gateway-shutdown` broadcast, before Nest's `forceCloseConnections` backstop takes over (RES-SSE-4a) |
 | `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (real 404, run genuinely does not exist) ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS` | no | `15000` | TTL (ms) for the cached "svc unreachable" ownership marker — deliberately WIDER than the real-404 TTL above, so a sustained svc outage doesn't drive a fresh HMAC-signed fetch on every reconnect for the same run (RES-SSE-3) |
@@ -103,6 +104,21 @@ reflects Redis and svc reachability (`200` vs `503`) with a GENERIC failure mess
 never the configured host/URL — so they MUST still be blocked from external traffic at
 the infrastructure layer (LB/ingress source-IP allowlist or k8s NetworkPolicy) to
 prevent internet-visible Redis/svc-state inference (SSE-GW-6).
+
+### SIGTERM drain (RES-SSE-4a)
+Before this, `forceCloseConnections: true` meant every rolling deploy abruptly severed
+every open SSE stream with zero warning. `beforeApplicationShutdown` (wired via
+`app.enableShutdownHooks()` in `main.ts`) now runs a bounded drain first:
+1. New `subscribe()` calls are rejected immediately with `503` + `Retry-After: 1` (no
+   per-org slot consumed) — the pod is going away regardless, so route the client
+   elsewhere right away rather than admitting a stream about to be force-closed.
+2. Every already-open connection receives one `gateway-shutdown` frame (see the SSE
+   events table below) so its `EventSource` can reconnect proactively.
+3. The gateway waits up to `SHUTDOWN_DRAIN_MS` (default 4s) for those connections to
+   close naturally — exiting early the moment the last one leaves, never waiting out
+   the full window unnecessarily.
+4. Control returns to Nest's shutdown sequence, which then force-closes any stragglers
+   (`forceCloseConnections: true` — kept as the backstop, not replaced).
 
 ### Gateway-level SSE events (RES-SSE-3b / RES-SSE-4a)
 In addition to per-run events (`event: <run-event-type>\ndata: <run-event-json>\n\n`,

@@ -1442,3 +1442,122 @@ describe('SseFanoutService gateway-degraded / gateway-recovered broadcast (RES-S
     expect(res._written.length).toBe(before);
   });
 });
+
+// ── RES-SSE-4a: SIGTERM drain via beforeApplicationShutdown ───────────────
+describe('SseFanoutService SIGTERM drain (RES-SSE-4a)', () => {
+  afterEach(() => {
+    delete process.env.SHUTDOWN_DRAIN_MS;
+  });
+
+  it('rejects NEW streams with 503 + Retry-After once draining, without consuming a per-org slot', async () => {
+    const { service, slots } = await buildService();
+    void service.beforeApplicationShutdown('SIGTERM');
+    await flush();
+
+    const res = makeRes();
+    await service.subscribe('run-late', 'org-abc', asResponse(res));
+
+    expect(res.statusCode).toBe(503);
+    expect(res.setHeader).toHaveBeenCalledWith('Retry-After', expect.any(String) as string);
+    expect(res.end).toHaveBeenCalled();
+    expect(slots.admit).not.toHaveBeenCalled();
+  });
+
+  it('broadcasts a gateway-shutdown event to every already-connected client', async () => {
+    const { service } = await buildService();
+    const resA = makeRes();
+    const resB = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(resA));
+    await service.subscribe('run-b', 'org-b', asResponse(resB));
+    await flush();
+
+    void service.beforeApplicationShutdown('SIGTERM');
+    await flush();
+
+    expect(resA._written.some((f) => f.startsWith('event: gateway-shutdown'))).toBe(true);
+    expect(resB._written.some((f) => f.startsWith('event: gateway-shutdown'))).toBe(true);
+  });
+
+  it('does NOT reject existing (already-admitted) streams — only NEW subscribe() calls', async () => {
+    const { service } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await flush();
+
+    void service.beforeApplicationShutdown('SIGTERM');
+    await flush();
+
+    expect(res.statusCode).toBe(200);
+    expect(res.end).not.toHaveBeenCalled();
+  });
+
+  it('resolves BEFORE the full SHUTDOWN_DRAIN_MS window once all connections close naturally', async () => {
+    jest.useFakeTimers();
+    process.env.SHUTDOWN_DRAIN_MS = '4000';
+    const { service } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await flush();
+
+    const shutdownPromise = service.beforeApplicationShutdown('SIGTERM');
+    await flush();
+
+    res.emit('close'); // client reacts to gateway-shutdown and disconnects promptly
+    await flush();
+
+    // Advance far short of the 4s window — if the implementation always waited
+    // out the full window, this assertion would time out (the promise mock
+    // never resolves without further fake-timer advancement).
+    await jest.advanceTimersByTimeAsync(200);
+    await expect(shutdownPromise).resolves.toBeUndefined();
+    jest.useRealTimers();
+  });
+
+  it('waits up to SHUTDOWN_DRAIN_MS then proceeds even when a connection never closes', async () => {
+    jest.useFakeTimers();
+    process.env.SHUTDOWN_DRAIN_MS = '4000';
+    const { service } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-stuck', 'org-abc', asResponse(res));
+    await flush();
+
+    let resolved = false;
+    const shutdownPromise = service.beforeApplicationShutdown('SIGTERM').then(() => {
+      resolved = true;
+    });
+    await flush();
+
+    await jest.advanceTimersByTimeAsync(3000);
+    expect(resolved).toBe(false); // still short of the 4s deadline
+
+    await jest.advanceTimersByTimeAsync(1200); // cross the deadline
+    await shutdownPromise;
+    expect(resolved).toBe(true);
+    jest.useRealTimers();
+  });
+
+  it('SHUTDOWN_DRAIN_MS overrides the default window', async () => {
+    jest.useFakeTimers();
+    process.env.SHUTDOWN_DRAIN_MS = '500';
+    const { service } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-stuck2', 'org-abc', asResponse(res));
+    await flush();
+
+    let resolved = false;
+    const shutdownPromise = service.beforeApplicationShutdown('SIGTERM').then(() => {
+      resolved = true;
+    });
+    await flush();
+
+    await jest.advanceTimersByTimeAsync(600); // past the overridden 500ms window
+    await shutdownPromise;
+    expect(resolved).toBe(true);
+    jest.useRealTimers();
+  });
+
+  it('resolves immediately when there are no live connections to drain', async () => {
+    const { service } = await buildService();
+    await expect(service.beforeApplicationShutdown('SIGTERM')).resolves.toBeUndefined();
+  });
+});

@@ -135,6 +135,19 @@ describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
     ).toThrow(/SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS/);
   });
 
+  // RES-SSE-4a: SHUTDOWN_DRAIN_MS bounds the SIGTERM drain wait.
+  it('throws on a bad SHUTDOWN_DRAIN_MS even when the required vars are present (RES-SSE-4a)', () => {
+    expect(() =>
+      validateBootEnv({
+        NODE_ENV: 'production',
+        SVC_INTERNAL_URL: 'https://svc.internal:3000',
+        SVC_INTERNAL_TOKEN: 'tok',
+        JWT_ACCESS_SECRET: 'a'.repeat(48),
+        SHUTDOWN_DRAIN_MS: 'not-a-number',
+      }),
+    ).toThrow(/SHUTDOWN_DRAIN_MS/);
+  });
+
   // RES-SSE-3: SVC_HEALTH_TIMEOUT_MS bounds /ready's svc-reachability probe
   // (health.controller.ts) — same treatment as every sibling tuning env.
   it('throws on a bad SVC_HEALTH_TIMEOUT_MS even when the required vars are present (RES-SSE-3)', () => {

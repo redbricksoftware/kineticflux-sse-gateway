@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, OnModuleInit, type BeforeApplicationShutdown } from '@nestjs/common';
 import type { Response } from 'express';
 import type { Redis } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
@@ -52,7 +52,7 @@ interface ConnEntry {
 }
 
 @Injectable()
-export class SseFanoutService implements OnModuleInit {
+export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown {
   // NOTE: this service does NOT hold its own SSE_PER_ORG_LIMIT copy. The per-org
   // admission decision AND the 429-body count are owned SOLELY by
   // OrgSlotAccountingService.admit() (which reads SSE_PER_ORG_LIMIT and returns the
@@ -111,6 +111,31 @@ export class SseFanoutService implements OnModuleInit {
    * broadcasts a spurious "recovered".
    */
   private subscriberDegraded = false;
+
+  /**
+   * RES-SSE-4a: true from the moment `beforeApplicationShutdown` runs — every
+   * NEW `subscribe()` call is rejected (503 + Retry-After) so the client is
+   * routed to a different pod immediately instead of being admitted onto a
+   * stream that will be force-closed within `shutdownDrainMs` anyway.
+   * Already-admitted connections are UNAFFECTED by this flag; they only see
+   * the `gateway-shutdown` broadcast and the eventual force-close backstop.
+   */
+  private draining = false;
+
+  /**
+   * RES-SSE-4a: bounded grace window `beforeApplicationShutdown` waits for
+   * already-open connections to close naturally (in response to the
+   * `gateway-shutdown` broadcast) before returning control to Nest's shutdown
+   * sequence, which then proceeds to the `forceCloseConnections: true`
+   * backstop (appBootstrap.ts nestFactoryOptions). Override via
+   * SHUTDOWN_DRAIN_MS.
+   */
+  private readonly shutdownDrainMs = parseNumericEnv('SHUTDOWN_DRAIN_MS', 4000);
+
+  /** Poll granularity for the drain wait — small enough that the wait exits
+   * promptly once connections close, without busy-looping. Not env-tunable:
+   * an internal implementation detail, not an operational knob. */
+  private readonly drainPollMs = 100;
 
   constructor(
     @Inject(SUBSCRIBER_REDIS) private readonly subscriber: Redis,
@@ -227,6 +252,50 @@ export class SseFanoutService implements OnModuleInit {
   }
 
   /**
+   * RES-SSE-4a: SIGTERM drain. Wired via Nest's `beforeApplicationShutdown`
+   * hook, which runs AFTER `onModuleDestroy()` handlers but BEFORE Nest closes
+   * the underlying HTTP server (NestJS lifecycle-events docs) — i.e. before
+   * `forceCloseConnections: true` (appBootstrap.ts nestFactoryOptions)
+   * forcibly severs every open SSE stream with zero warning. Requires
+   * `app.enableShutdownHooks()` (main.ts) to be wired at all.
+   *
+   * Sequence: (1) stop admitting NEW streams — `subscribe()`'s draining check
+   * (below) returns 503 + Retry-After immediately, so a client mid-reconnect is
+   * routed to a different pod rather than admitted onto a stream about to be
+   * force-closed; (2) push one `gateway-shutdown` frame to every ALREADY-open
+   * connection so its `EventSource` can proactively reconnect (browsers
+   * auto-reconnect on stream end, and the connect-time `retry: 5000` hint
+   * means it lands on another pod); (3) wait up to `shutdownDrainMs` for those
+   * connections to close NATURALLY (polled via `allConnections.size`, exiting
+   * early the moment the last one leaves rather than always waiting out the
+   * full window); (4) return, letting Nest's shutdown sequence proceed to the
+   * `forceCloseConnections` backstop for any stragglers.
+   *
+   * Never throws: a shutdown path must not itself block or crash shutdown.
+   */
+  async beforeApplicationShutdown(signal?: string): Promise<void> {
+    this.draining = true;
+    this.logger.log('SSE gateway draining for shutdown', {
+      signal,
+      drainMs: this.shutdownDrainMs,
+      activeConnections: this.allConnections.size,
+    });
+    this.broadcastGatewayEvent('gateway-shutdown', { retryAfterMs: this.shutdownDrainMs });
+
+    const deadline = Date.now() + this.shutdownDrainMs;
+    while (this.allConnections.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await this.delay(Math.min(this.drainPollMs, remaining));
+    }
+    this.logger.log('SSE gateway drain window complete', { remainingConnections: this.allConnections.size });
+  }
+
+  private delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /**
    * SSE-BUG-002 part 2: issue the first-writer SUBSCRIBE under a hard deadline.
    *
    * The SUBSCRIBER client is deliberately built with `maxRetriesPerRequest: null` and NO
@@ -270,6 +339,19 @@ export class SseFanoutService implements OnModuleInit {
   }
 
   async subscribe(runId: string, orgId: string, res: Response): Promise<void> {
+    // RES-SSE-4a: reject NEW streams once draining for shutdown — this pod is
+    // going away within `shutdownDrainMs` regardless, so route the client to a
+    // different pod immediately instead of admitting a stream (and consuming
+    // a per-org slot) that will just be force-closed shortly after. Checked
+    // BEFORE any admission work, mirroring the org-cap 429 branch below.
+    if (this.draining) {
+      res.statusCode = 503;
+      res.setHeader('Retry-After', '1');
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: 'gateway_shutting_down' }));
+      return;
+    }
+
     // SSE-PERF-001: unique per-connection id, tracked (with a heartbeat-refreshed
     // liveness score) in OrgSlotAccountingService instead of a persistent
     // INCR/DECR counter, so a crashed/SIGKILLed gateway self-heals the org's
