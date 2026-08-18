@@ -54,6 +54,8 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env, logger?: B
   // RES-SSE-4a: bounded grace window for the SIGTERM drain (sseFanout.service.ts
   // beforeApplicationShutdown).
   validateNumericEnv('SHUTDOWN_DRAIN_MS', env.SHUTDOWN_DRAIN_MS, 4000);
+  // RES-SSE-4b: process-wide soft connection ceiling (sseFanout.service.ts).
+  validateNumericEnv('MAX_TOTAL_CONNECTIONS', env.MAX_TOTAL_CONNECTIONS, 2000);
 
   // Cross-check the absolute SSE session cap against the access-token TTL (SSE-SEC-001
   // Part A / ssefanoutser-1-4 + ssefanoutser-1-2). When ACCESS_TOKEN_TTL_MS is supplied,

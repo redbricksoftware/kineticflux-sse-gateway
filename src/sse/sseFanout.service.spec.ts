@@ -1561,3 +1561,81 @@ describe('SseFanoutService SIGTERM drain (RES-SSE-4a)', () => {
     await expect(service.beforeApplicationShutdown('SIGTERM')).resolves.toBeUndefined();
   });
 });
+
+// ── RES-SSE-4b: process-wide soft connection ceiling ───────────────────────
+describe('SseFanoutService process-wide soft connection ceiling (RES-SSE-4b)', () => {
+  afterEach(() => {
+    delete process.env.MAX_TOTAL_CONNECTIONS;
+  });
+
+  it('rejects with 429 + Retry-After once the process-wide ceiling is reached, without consuming a per-org slot', async () => {
+    process.env.MAX_TOTAL_CONNECTIONS = '1';
+    const { service, slots } = await buildService();
+    const res1 = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res1));
+    await flush();
+    expect(res1.statusCode).toBe(200);
+
+    slots.admit.mockClear();
+    const res2 = makeRes();
+    await service.subscribe('run-b', 'org-b', asResponse(res2));
+
+    expect(res2.statusCode).toBe(429);
+    expect(res2.setHeader).toHaveBeenCalledWith('Retry-After', expect.any(String) as string);
+    expect(res2.end).toHaveBeenCalledWith(JSON.stringify({ error: 'too_many_connections', limit: 1 }));
+    expect(slots.admit).not.toHaveBeenCalled();
+  });
+
+  it('admits normally while under the ceiling', async () => {
+    process.env.MAX_TOTAL_CONNECTIONS = '5';
+    const { service } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await flush();
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('frees a ceiling slot when a connection disconnects, admitting the next one', async () => {
+    process.env.MAX_TOTAL_CONNECTIONS = '1';
+    const { service } = await buildService();
+    const res1 = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res1));
+    await flush();
+
+    res1.emit('close');
+    await flush();
+
+    const res2 = makeRes();
+    await service.subscribe('run-b', 'org-b', asResponse(res2));
+    await flush();
+    expect(res2.statusCode).toBe(200);
+  });
+
+  it('the draining check (503) wins over the ceiling check (429) while draining', async () => {
+    process.env.MAX_TOTAL_CONNECTIONS = '1';
+    const { service } = await buildService();
+    void service.beforeApplicationShutdown('SIGTERM');
+    await flush();
+
+    const res = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res));
+    expect(res.statusCode).toBe(503);
+  });
+
+  it('MAX_TOTAL_CONNECTIONS overrides the default ceiling', async () => {
+    process.env.MAX_TOTAL_CONNECTIONS = '2';
+    const { service } = await buildService();
+    const res1 = makeRes();
+    const res2 = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res1));
+    await flush();
+    await service.subscribe('run-b', 'org-b', asResponse(res2));
+    await flush();
+    expect(res1.statusCode).toBe(200);
+    expect(res2.statusCode).toBe(200);
+
+    const res3 = makeRes();
+    await service.subscribe('run-c', 'org-c', asResponse(res3));
+    expect(res3.statusCode).toBe(429);
+  });
+});

@@ -137,6 +137,18 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
    * an internal implementation detail, not an operational knob. */
   private readonly drainPollMs = 100;
 
+  /**
+   * RES-SSE-4b: process-wide soft ceiling on concurrent SSE connections — a
+   * backstop against aggregate fd/memory exhaustion that the per-org cap
+   * (OrgSlotAccountingService, Redis-backed, cluster-global) does not cover:
+   * many orgs each comfortably under their own cap can still, in aggregate,
+   * exhaust ONE instance. Enforced via `allConnections.size`, an in-process
+   * counter — unlike the per-org cap there is no fail-open-on-Redis-error
+   * question, since this check can never itself fail. Override via
+   * MAX_TOTAL_CONNECTIONS.
+   */
+  private readonly maxTotalConnections = parseNumericEnv('MAX_TOTAL_CONNECTIONS', 2000);
+
   constructor(
     @Inject(SUBSCRIBER_REDIS) private readonly subscriber: Redis,
     private readonly slots: OrgSlotAccountingService,
@@ -349,6 +361,20 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
       res.setHeader('Retry-After', '1');
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ error: 'gateway_shutting_down' }));
+      return;
+    }
+
+    // RES-SSE-4b: process-wide soft connection ceiling, checked BEFORE the
+    // per-org admit() so an instance already at capacity doesn't spend a
+    // Redis round trip (or reserve a per-org slot) on a connection it's about
+    // to reject anyway. Mirrors the org-cap 429 body shape below (`limit`
+    // reports what THIS check actually enforced, not a second env copy of
+    // it — same discipline as the org-cap's `count`).
+    if (this.allConnections.size >= this.maxTotalConnections) {
+      res.statusCode = 429;
+      res.setHeader('Retry-After', '5');
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: 'too_many_connections', limit: this.maxTotalConnections }));
       return;
     }
 

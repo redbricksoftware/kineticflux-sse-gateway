@@ -42,6 +42,7 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `SVC_INTERNAL_TIMEOUT_MS` | no | `5000` | Run-ownership fetch timeout (ms) |
 | `SVC_HEALTH_TIMEOUT_MS` | no | `1500` | Timeout (ms) for `/ready`'s svc-reachability probe (`GET SVC_INTERNAL_URL/health` — svc's public liveness endpoint, RES-SSE-3) |
 | `SHUTDOWN_DRAIN_MS` | no | `4000` | Bounded grace window (ms) `beforeApplicationShutdown` waits for open SSE streams to close naturally after the `gateway-shutdown` broadcast, before Nest's `forceCloseConnections` backstop takes over (RES-SSE-4a) |
+| `MAX_TOTAL_CONNECTIONS` | no | `2000` | Process-wide soft ceiling on concurrent SSE connections (in-process counter, checked alongside — and before — the per-org cap) — `429 too_many_connections` over the limit (RES-SSE-4b) |
 | `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (real 404, run genuinely does not exist) ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS` | no | `15000` | TTL (ms) for the cached "svc unreachable" ownership marker — deliberately WIDER than the real-404 TTL above, so a sustained svc outage doesn't drive a fresh HMAC-signed fetch on every reconnect for the same run (RES-SSE-3) |

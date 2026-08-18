@@ -148,6 +148,19 @@ describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
     ).toThrow(/SHUTDOWN_DRAIN_MS/);
   });
 
+  // RES-SSE-4b: MAX_TOTAL_CONNECTIONS bounds the process-wide connection ceiling.
+  it('throws on a bad MAX_TOTAL_CONNECTIONS even when the required vars are present (RES-SSE-4b)', () => {
+    expect(() =>
+      validateBootEnv({
+        NODE_ENV: 'production',
+        SVC_INTERNAL_URL: 'https://svc.internal:3000',
+        SVC_INTERNAL_TOKEN: 'tok',
+        JWT_ACCESS_SECRET: 'a'.repeat(48),
+        MAX_TOTAL_CONNECTIONS: 'not-a-number',
+      }),
+    ).toThrow(/MAX_TOTAL_CONNECTIONS/);
+  });
+
   // RES-SSE-3: SVC_HEALTH_TIMEOUT_MS bounds /ready's svc-reachability probe
   // (health.controller.ts) — same treatment as every sibling tuning env.
   it('throws on a bad SVC_HEALTH_TIMEOUT_MS even when the required vars are present (RES-SSE-3)', () => {
