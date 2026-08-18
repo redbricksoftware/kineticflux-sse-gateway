@@ -42,7 +42,8 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `SVC_INTERNAL_TIMEOUT_MS` | no | `5000` | Run-ownership fetch timeout (ms) |
 | `SVC_HEALTH_TIMEOUT_MS` | no | `1500` | Timeout (ms) for `/ready`'s svc-reachability probe (`GET SVC_INTERNAL_URL/health` — svc's public liveness endpoint, RES-SSE-3) |
 | `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms) |
-| `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (not-found/error) ownership cache TTL (ms) |
+| `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (real 404, run genuinely does not exist) ownership cache TTL (ms) |
+| `SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS` | no | `15000` | TTL (ms) for the cached "svc unreachable" ownership marker — deliberately WIDER than the real-404 TTL above, so a sustained svc outage doesn't drive a fresh HMAC-signed fetch on every reconnect for the same run (RES-SSE-3) |
 | `SVC_RUN_OWNER_CACHE_MAX_SIZE` | no | `10000` | Hard cap on the run→org ownership cache (sweep-expired-then-clear eviction, `storeCache`) |
 | `SVC_RUN_OWNER_MAX_MISSES` | no | `20` | Per-org cap on ownership cache-misses per window before getRunOrg short-circuits to 403 (miss-rate limiter) |
 | `SVC_RUN_OWNER_MISS_WINDOW_MS` | no | `60000` | Fixed window (ms, anchored at first miss) for the per-org `SVC_RUN_OWNER_MAX_MISSES` counter |

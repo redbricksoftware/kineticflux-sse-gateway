@@ -121,6 +121,20 @@ describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
     ).toThrow(/SSE_REDIS_COMMAND_TIMEOUT_MS/);
   });
 
+  // RES-SSE-3: the cached-unavailability TTL gets the same boot-validated
+  // treatment as its real-404 sibling (SVC_RUN_OWNER_NEG_CACHE_TTL_MS).
+  it('throws on a bad SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS even when the required vars are present (RES-SSE-3)', () => {
+    expect(() =>
+      validateBootEnv({
+        NODE_ENV: 'production',
+        SVC_INTERNAL_URL: 'https://svc.internal:3000',
+        SVC_INTERNAL_TOKEN: 'tok',
+        JWT_ACCESS_SECRET: 'a'.repeat(48),
+        SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS: 'not-a-number',
+      }),
+    ).toThrow(/SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS/);
+  });
+
   // RES-SSE-3: SVC_HEALTH_TIMEOUT_MS bounds /ready's svc-reachability probe
   // (health.controller.ts) — same treatment as every sibling tuning env.
   it('throws on a bad SVC_HEALTH_TIMEOUT_MS even when the required vars are present (RES-SSE-3)', () => {

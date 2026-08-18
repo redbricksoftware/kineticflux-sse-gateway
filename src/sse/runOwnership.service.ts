@@ -25,11 +25,19 @@ import { parseNumericEnv } from '../bootValidation.js';
  * body resolves to `null` (treated as "not owned" by the controller → 403).
  */
 
-/** Shape for entries in the in-memory ownership cache. */
-interface CacheEntry {
-  org: string | null;
-  expiresAt: number;
-}
+/**
+ * Shape for entries in the in-memory ownership cache.
+ *
+ * RES-SSE-3: a cache-miss lookup that could not be completed AUTHORITATIVELY
+ * (network error/timeout, svc non-2xx, contract-violating body) is now ALSO
+ * cached — as an 'unavailable' marker with its own (wider) TTL — instead of
+ * driving a fresh HMAC-signed svc call on every single connection attempt
+ * during an outage. An 'org' entry is svc's definitive answer (a real org, or
+ * null for a real 404); an 'unavailable' entry carries no org at all, since
+ * it says nothing about the run — only that the last lookup couldn't
+ * complete. See `storeUnavailable` / the cache-read branch in `getRunOrg`.
+ */
+type CacheEntry = { kind: 'org'; org: string | null; expiresAt: number } | { kind: 'unavailable'; expiresAt: number };
 
 /** Per-(org,user) miss-counter entry for the SSE-GW-7 rate-limiter. */
 interface MissCounter {
@@ -149,8 +157,23 @@ export class RunOwnershipService {
   /**
    * Negative-hit TTL: don't pin a not-yet-existing run forever — it may be
    * created soon after the first miss. Override via SVC_RUN_OWNER_NEG_CACHE_TTL_MS.
+   * This is for a REAL, authoritative 404 only — see `infraNegCacheTtlMs` below
+   * for the (deliberately wider) TTL used when svc couldn't be reached at all.
    */
   private readonly negCacheTtlMs = parseNumericEnv('SVC_RUN_OWNER_NEG_CACHE_TTL_MS', 5000);
+
+  /**
+   * RES-SSE-3: TTL for the cached 'unavailable' marker (a cache-miss lookup
+   * that could not complete authoritatively — network error/timeout, svc
+   * non-2xx, or a contract-violating body). Deliberately WIDER than
+   * `negCacheTtlMs`: a real 404 is cheap to re-verify and self-heals fast
+   * (the run may appear moments later), but during a sustained svc outage the
+   * short 5s window meant every actively-retried run drove a fresh
+   * HMAC-signed fetch (plus the one bounded retry) every 5 seconds — extra
+   * load on exactly the dependency that's already struggling. Override via
+   * SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS.
+   */
+  private readonly infraNegCacheTtlMs = parseNumericEnv('SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS', 15_000);
 
   /** Cap to bound memory usage in long-running gateway processes.
    * Env-overridable (SVC_RUN_OWNER_CACHE_MAX_SIZE) so the hard cap is tunable
@@ -360,9 +383,14 @@ export class RunOwnershipService {
    * apart from "this run genuinely doesn't exist / isn't yours".
    *
    * Results are cached: positive for `cacheTtlMs` (run→org is immutable),
-   * negative for `negCacheTtlMs` so a not-yet-existing run isn't pinned. A
-   * cache HIT always resolves (never throws) — only a fresh cache-miss fetch
-   * can surface RunOwnershipUnavailableError.
+   * negative for `negCacheTtlMs` so a not-yet-existing run isn't pinned.
+   * RES-SSE-3: a non-authoritative outcome is ALSO cached, as a distinct
+   * 'unavailable' marker with its own (wider) `infraNegCacheTtlMs` — so a
+   * cache HIT can now ALSO throw RunOwnershipUnavailableError, replaying the
+   * "retry later" signal without a fresh svc round trip. Its `retryAfterMs`
+   * reflects the REMAINING cache TTL (not the fresh-failure default), so a
+   * well-behaved client backs off exactly as long as the cache entry is
+   * actually still live.
    *
    * @param flowRunId  UUID of the flow run.
    * @param requestId  Optional correlation id threaded from the HTTP request.
@@ -380,10 +408,12 @@ export class RunOwnershipService {
    * @throws RunOwnershipUnavailableError (RES-SSE-2) when a cache-miss lookup
    *                   could not be completed AUTHORITATIVELY — network error/
    *                   timeout (after the one bounded retry), svc non-2xx, or a
-   *                   contract-violating 200 body. Distinct from the fail-closed
-   *                   `null` return (controller → 403, reserved for a lookup
-   *                   svc DID answer definitively: unknown run or cross-org
-   *                   mismatch) — this maps to controller → 503 + Retry-After.
+   *                   contract-violating 200 body — OR (RES-SSE-3) when a
+   *                   PRIOR such failure is still live in the cache. Distinct
+   *                   from the fail-closed `null` return (controller → 403,
+   *                   reserved for a lookup svc DID answer definitively:
+   *                   unknown run or cross-org mismatch) — this maps to
+   *                   controller → 503 + Retry-After.
    */
   async getRunOrg(flowRunId: string, requestId?: string, orgId?: string, userId?: string): Promise<string | null> {
     const baseUrl = process.env.SVC_INTERNAL_URL;
@@ -418,6 +448,15 @@ export class RunOwnershipService {
     // OWN-1: check the in-memory cache before making a network call.
     const cached = this.cache.get(flowRunId);
     if (cached !== undefined && cached.expiresAt > Date.now()) {
+      if (cached.kind === 'unavailable') {
+        // RES-SSE-3: replay the "retry later" signal from cache — no fresh
+        // svc round trip. retryAfterMs is the REMAINING cache TTL (not the
+        // fresh-failure default) so the client backs off exactly as long as
+        // this entry is still live. Never charged to the miss-rate budget
+        // below: this returns before the gate/charge is even reached, mirroring
+        // how a fresh non-authoritative outcome is always free (isChargeableMiss).
+        throw new RunOwnershipUnavailableError(Math.max(0, cached.expiresAt - Date.now()));
+      }
       return cached.org;
     }
 
@@ -524,6 +563,9 @@ export class RunOwnershipService {
         this.logger.warn('Run-ownership check failed after retry (fetch/timeout error)', { err: retryErr });
         // Network error, timeout/abort survived the retry — the lookup never
         // completed, so it says nothing about the run (runownership-1-2).
+        // RES-SSE-3: cache the unavailability itself so a same-run retry
+        // during a sustained outage doesn't re-fetch.
+        this.storeUnavailable(flowRunId, Date.now() + this.infraNegCacheTtlMs);
         return { org: null, authoritative: false };
       }
     }
@@ -551,6 +593,9 @@ export class RunOwnershipService {
         // their anti-probing budget. A prober cannot induce these: the only
         // input they control is the (UUID-validated) run id, for which svc
         // answers 404 or 200.
+        // RES-SSE-3: cache the unavailability so a same-run retry during a
+        // sustained outage doesn't re-fetch.
+        this.storeUnavailable(flowRunId, Date.now() + this.infraNegCacheTtlMs);
         return { org: null, authoritative: false };
       }
       const body = (await resp.json()) as { organizationId?: unknown };
@@ -566,6 +611,9 @@ export class RunOwnershipService {
       // An unparseable body — the lookup never completed, so it says nothing
       // about the run (runownership-1-2). NOT retried: svc DID respond, so
       // this is a body-contract problem, not a dropped packet.
+      // RES-SSE-3: cache the unavailability so a same-run retry during a
+      // sustained outage doesn't re-fetch.
+      this.storeUnavailable(flowRunId, Date.now() + this.infraNegCacheTtlMs);
       return { org: null, authoritative: false };
     }
   }
@@ -604,23 +652,39 @@ export class RunOwnershipService {
   }
 
   /**
-   * Inserts an entry into the cache. Before inserting, sweeps expired entries
-   * to bound memory growth. If the map is still at/above the hard cap after the
-   * sweep, clears it entirely (prefer a cold cache over unbounded growth).
+   * Sweeps expired entries to bound memory growth, then — if the map is still
+   * at/above the hard cap after the sweep — clears it entirely (prefer a cold
+   * cache over unbounded growth). Shared by `storeCache` and (RES-SSE-3)
+   * `storeUnavailable` so both cache-entry kinds get identical eviction.
    */
-  private storeCache(flowRunId: string, org: string | null, expiresAt: number): void {
+  private evictExpiredForInsert(): void {
     const now = Date.now();
-    // Sweep expired entries first.
     for (const [key, entry] of this.cache) {
       if (entry.expiresAt <= now) {
         this.cache.delete(key);
       }
     }
-    // Hard cap: if still at max after sweep, clear entirely.
     if (this.cache.size >= this.cacheMaxSize) {
       this.cache.clear();
     }
-    this.cache.set(flowRunId, { org, expiresAt });
+  }
+
+  /** Inserts a definitive ('org') entry into the cache — see `evictExpiredForInsert`. */
+  private storeCache(flowRunId: string, org: string | null, expiresAt: number): void {
+    this.evictExpiredForInsert();
+    this.cache.set(flowRunId, { kind: 'org', org, expiresAt });
+  }
+
+  /**
+   * RES-SSE-3: inserts an 'unavailable' marker — a cache-miss lookup that
+   * could NOT be completed authoritatively. Replayed by the cache-read branch
+   * in `getRunOrg` as a fresh RunOwnershipUnavailableError, so repeated
+   * connection attempts during an svc outage get the fast 503 without a new
+   * network round trip each time. See `evictExpiredForInsert`.
+   */
+  private storeUnavailable(flowRunId: string, expiresAt: number): void {
+    this.evictExpiredForInsert();
+    this.cache.set(flowRunId, { kind: 'unavailable', expiresAt });
   }
 
   /**

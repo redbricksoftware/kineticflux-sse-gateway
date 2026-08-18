@@ -33,6 +33,10 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env, logger?: B
   validateNumericEnv('SVC_INTERNAL_TIMEOUT_MS', env.SVC_INTERNAL_TIMEOUT_MS, 5000);
   validateNumericEnv('SVC_RUN_OWNER_CACHE_TTL_MS', env.SVC_RUN_OWNER_CACHE_TTL_MS, 5 * 60 * 1000);
   validateNumericEnv('SVC_RUN_OWNER_NEG_CACHE_TTL_MS', env.SVC_RUN_OWNER_NEG_CACHE_TTL_MS, 5000);
+  // RES-SSE-3: TTL for the cached "svc unreachable" ownership-lookup marker —
+  // deliberately wider than the real-404 SVC_RUN_OWNER_NEG_CACHE_TTL_MS above
+  // (runOwnership.service.ts, `infraNegCacheTtlMs`).
+  validateNumericEnv('SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS', env.SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS, 15_000);
   validateNumericEnv('SVC_RUN_OWNER_MAX_MISSES', env.SVC_RUN_OWNER_MAX_MISSES, 20);
   validateNumericEnv('SVC_RUN_OWNER_MISS_WINDOW_MS', env.SVC_RUN_OWNER_MISS_WINDOW_MS, 60_000);
   // SSE-SEC-005: the ownership cache hard cap was read via parseNumericEnv at

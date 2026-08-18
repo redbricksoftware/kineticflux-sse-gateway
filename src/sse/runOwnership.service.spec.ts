@@ -165,16 +165,23 @@ describe('RunOwnershipService', () => {
     expect(new RunOwnershipUnavailableError(2_500).retryAfterSeconds).toBe(3);
   });
 
-  it('RES-SSE-2: a non-authoritative outcome is NOT cached — the very next lookup for the same run fetches again', async () => {
+  // RES-SSE-3: a non-authoritative outcome IS now cached — as a distinct
+  // "unavailable" marker with its OWN (wider) TTL, separate from the real-404
+  // negative cache. Before this, every single connection attempt during an
+  // svc outage drove a fresh HMAC-signed fetch (plus RES-SSE-2's one bounded
+  // retry), doubling load on exactly the struggling dependency. See the
+  // "widened infra-unavailable cache" describe block below for the TTL/expiry
+  // behavior; this test just pins that a SECOND lookup within the window is
+  // served from cache (no fetch) and still throws the same signal.
+  it('RES-SSE-3: a non-authoritative outcome IS cached — a second lookup within the infra-neg TTL window replays the 503 signal without a fresh fetch', async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 503, json: () => Promise.resolve({}) });
     await expect(service.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
 
-    // If the failure had been cached (like a real 404 negative hit), this
-    // second call would short-circuit at the cache check and never call
-    // fetch again — asserting the call count catches that regression.
+    // Served from the cached "unavailable" marker — svc is NOT called again,
+    // and the mocked 200 below is never consumed.
     fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
-    await expect(service.getRunOrg(RUN)).resolves.toBe(ORG);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await expect(service.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('fails closed (null) and does NOT fetch when SVC_INTERNAL_URL/TOKEN are unset', async () => {
@@ -265,6 +272,106 @@ describe('RunOwnershipService', () => {
     const after = await service.getRunOrg(RUN2);
     expect(after).toBe(ORG);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // ── RES-SSE-3: widened infra-unavailable negative cache ──────────────────
+  describe('RES-SSE-3: widened infra-unavailable negative cache', () => {
+    afterEach(() => {
+      delete process.env.SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS;
+    });
+
+    it('serves the cached "unavailable" marker (no fetch) within the infra TTL, then refetches after it expires', async () => {
+      jest.useFakeTimers();
+
+      fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
+      await expect(service.getRunOrg(RUN2)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Within the window (default 15s) → served from cache, no refetch.
+      jest.advanceTimersByTime(10_000);
+      await expect(service.getRunOrg(RUN2)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Past the window → fresh fetch.
+      jest.advanceTimersByTime(6_000);
+      fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+      await expect(service.getRunOrg(RUN2)).resolves.toBe(ORG);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('uses a WIDER default TTL than the real-404 negative cache (15s vs 5s) — the two must not share a window', async () => {
+      jest.useFakeTimers();
+
+      // Real 404 (authoritative) — the SHORT negCacheTtlMs (5s default).
+      fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: () => Promise.resolve({}) });
+      await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+
+      // Infra failure (non-authoritative) for a DIFFERENT run — the WIDE infraNegCacheTtlMs.
+      fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
+      await expect(service.getRunOrg(RUN2)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Past the SHORT 404 TTL but still within the WIDE infra TTL: the real-404
+      // run refetches (its cache expired) while the infra-failure run is still
+      // served from cache.
+      jest.advanceTimersByTime(6_000);
+      fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: () => Promise.resolve({}) });
+      await expect(service.getRunOrg(RUN)).resolves.toBeNull(); // refetched
+      await expect(service.getRunOrg(RUN2)).rejects.toBeInstanceOf(RunOwnershipUnavailableError); // still cached
+      expect(fetchMock).toHaveBeenCalledTimes(3); // only the RUN refetch added a call
+    });
+
+    it('SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS overrides the default window', async () => {
+      jest.useFakeTimers();
+      process.env.SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS = '1000';
+      const s = new RunOwnershipService(logger as unknown as KFLogger);
+
+      fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
+      await expect(s.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+
+      jest.advanceTimersByTime(1500); // past the overridden 1s window
+      fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+      await expect(s.getRunOrg(RUN)).resolves.toBe(ORG);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('a cache-served "unavailable" replay does NOT consume the per-(org,user) miss-rate budget', async () => {
+      process.env.SVC_RUN_OWNER_MAX_MISSES = '1';
+      const s = new RunOwnershipService(logger as unknown as KFLogger);
+      const orgId = ORG;
+      const userId = 'user-infra';
+
+      // First lookup: infra failure — free (isChargeableMiss requires authoritative:true).
+      fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
+      await expect(s.getRunOrg(RUN, undefined, orgId, userId)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+
+      // Second lookup for the SAME run: served from the unavailable cache marker —
+      // never reaches the miss-rate gate at all. A DIFFERENT run's chargeable
+      // miss must still be allowed (budget of 1 untouched by the cache replay).
+      await expect(s.getRunOrg(RUN, undefined, orgId, userId)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: () => Promise.resolve({}) });
+      await expect(s.getRunOrg(RUN2, undefined, orgId, userId)).resolves.toBeNull();
+      delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+    });
+
+    it('RunOwnershipUnavailableError.retryAfterMs from a cache hit reflects the REMAINING TTL, not the fresh-failure default', async () => {
+      jest.useFakeTimers();
+      process.env.SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS = '15000';
+      const s = new RunOwnershipService(logger as unknown as KFLogger);
+
+      fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
+      await expect(s.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+
+      jest.advanceTimersByTime(10_000); // 10s of the 15s window elapsed
+      const err = await s.getRunOrg(RUN).catch((e: unknown) => e as RunOwnershipUnavailableError);
+      expect(err).toBeInstanceOf(RunOwnershipUnavailableError);
+      // ~5s left on the cached entry, not the (unrelated) fresh-failure default.
+      expect((err as RunOwnershipUnavailableError).retryAfterSeconds).toBeLessThanOrEqual(5);
+      expect((err as RunOwnershipUnavailableError).retryAfterSeconds).toBeGreaterThan(0);
+      delete process.env.SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS;
+    });
   });
 
   // ── OWN-2: SVC_INTERNAL_URL origin validation ─────────────────────────────
