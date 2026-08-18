@@ -92,10 +92,53 @@ export class RunOwnershipRateLimitedError extends Error {
   }
 }
 
+/**
+ * RES-SSE-2: thrown by getRunOrg when a cache-miss lookup could not be
+ * completed AUTHORITATIVELY (`OwnerLookup.authoritative === false` —
+ * network error/timeout, svc non-2xx, or a contract-violating 200 body).
+ *
+ * Before this, every failed lookup collapsed to the SAME fail-closed `null`
+ * the controller maps to 403 — indistinguishable from a genuine "this run
+ * belongs to a different org" denial. An svc outage therefore 403'd new
+ * streams exactly like a real authorization denial, and (once the 15-minute
+ * session cap forced re-auth mid-outage) silently killed an already-running
+ * stream's ability to reconnect. This is a DISTINCT "retry later" signal —
+ * the controller maps it to 503 + Retry-After instead, mirroring the
+ * existing RunOwnershipRateLimitedError → 429 + Retry-After pattern.
+ */
+export class RunOwnershipUnavailableError extends Error {
+  constructor(public readonly retryAfterMs: number) {
+    super('Run-ownership check unavailable (svc unreachable or answered non-authoritatively)');
+    this.name = 'RunOwnershipUnavailableError';
+  }
+
+  /** Retry-After in whole seconds (>=1), for the HTTP header. */
+  get retryAfterSeconds(): number {
+    return Math.max(1, Math.ceil(this.retryAfterMs / 1000));
+  }
+}
+
 @Injectable()
 export class RunOwnershipService {
   /** Per-request timeout for the internal call. Override via env for slow envs. */
   private readonly timeoutMs = parseNumericEnv('SVC_INTERNAL_TIMEOUT_MS', 5000);
+
+  /**
+   * RES-SSE-2: delay before the single bounded retry of a network-error/timeout
+   * fetch failure. Override via SVC_RUN_OWNER_RETRY_DELAY_MS. Applies ONLY to
+   * `fetch()` itself throwing (connection refused, DNS failure, abort/timeout)
+   * — never to a resolved non-2xx HTTP response (401/5xx), which is a real
+   * answer from svc, not a dropped packet.
+   */
+  private readonly retryDelayMs = parseNumericEnv('SVC_RUN_OWNER_RETRY_DELAY_MS', 250);
+
+  /**
+   * RES-SSE-2: Retry-After (ms) carried on RunOwnershipUnavailableError when a
+   * lookup fails closed non-authoritatively. Short by design — this signals a
+   * transient infra hiccup the caller's EventSource should retry soon, not a
+   * rate-limit window. Override via SVC_RUN_OWNER_UNAVAILABLE_RETRY_MS.
+   */
+  private readonly unavailableRetryAfterMs = parseNumericEnv('SVC_RUN_OWNER_UNAVAILABLE_RETRY_MS', 5000);
 
   /**
    * Positive-hit TTL: run→org is immutable once assigned, so 5 minutes is safe.
@@ -309,11 +352,17 @@ export class RunOwnershipService {
   }
 
   /**
-   * Returns the run's organizationId, or `null` if the run does not exist or the
-   * ownership lookup could not be completed (fail-closed).
+   * Returns the run's organizationId, or `null` if the run authoritatively
+   * does not exist (svc answered — a real 404). A lookup that could NOT be
+   * completed authoritatively (RES-SSE-2 — network error/timeout, svc non-2xx,
+   * or a contract-violating body) throws RunOwnershipUnavailableError instead
+   * of also collapsing to `null`, so the controller can tell "svc is down"
+   * apart from "this run genuinely doesn't exist / isn't yours".
    *
    * Results are cached: positive for `cacheTtlMs` (run→org is immutable),
-   * negative for `negCacheTtlMs` so a not-yet-existing run isn't pinned.
+   * negative for `negCacheTtlMs` so a not-yet-existing run isn't pinned. A
+   * cache HIT always resolves (never throws) — only a fresh cache-miss fetch
+   * can surface RunOwnershipUnavailableError.
    *
    * @param flowRunId  UUID of the flow run.
    * @param requestId  Optional correlation id threaded from the HTTP request.
@@ -328,6 +377,13 @@ export class RunOwnershipService {
    * @throws RunOwnershipRateLimitedError when the caller's miss budget is
    *                   exhausted — a distinct "retry later" signal (controller →
    *                   429) versus the fail-closed `null` return (controller → 403).
+   * @throws RunOwnershipUnavailableError (RES-SSE-2) when a cache-miss lookup
+   *                   could not be completed AUTHORITATIVELY — network error/
+   *                   timeout (after the one bounded retry), svc non-2xx, or a
+   *                   contract-violating 200 body. Distinct from the fail-closed
+   *                   `null` return (controller → 403, reserved for a lookup
+   *                   svc DID answer definitively: unknown run or cross-org
+   *                   mismatch) — this maps to controller → 503 + Retry-After.
    */
   async getRunOrg(flowRunId: string, requestId?: string, orgId?: string, userId?: string): Promise<string | null> {
     const baseUrl = process.env.SVC_INTERNAL_URL;
@@ -403,6 +459,13 @@ export class RunOwnershipService {
     const lookup = this.fetchOwner(flowRunId, requestId, parsed, token).then(
       (result) => {
         if (hold !== undefined && orgId !== undefined) this.settleCharge(hold, this.isChargeableMiss(result, orgId));
+        // RES-SSE-2: settle the charge (a non-authoritative outcome is always
+        // refunded — see isChargeableMiss) BEFORE surfacing the distinguishable
+        // "unavailable" signal, so the anti-probing budget accounting above is
+        // unaffected by whether the caller ends up seeing a thrown error here.
+        if (!result.authoritative) {
+          throw new RunOwnershipUnavailableError(this.unavailableRetryAfterMs);
+        }
         return result.org;
       },
       (err: unknown) => {
@@ -440,10 +503,32 @@ export class RunOwnershipService {
     const url = new URL(path, parsed).toString();
     const headers = this.buildHmacHeaders(token, 'GET', path, requestId);
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    // RES-SSE-2: exactly one bounded retry, and ONLY for a network-error/timeout
+    // failure of the fetch call itself (connection refused, DNS failure,
+    // abort). A resolved non-2xx HTTP response (401/5xx below) is svc actually
+    // answering — that is not retried here.
+    let resp: Response;
     try {
-      const resp = await fetch(url, { method: 'GET', headers, signal: controller.signal });
+      resp = await this.attemptFetch(url, headers);
+    } catch (err) {
+      this.logger.warn('Run-ownership check failed (fetch/timeout error); retrying once', { err });
+      await this.delay(this.retryDelayMs);
+      try {
+        resp = await this.attemptFetch(url, headers);
+      } catch (retryErr) {
+        // Keep the logged surface minimal: never attach the token or full URL
+        // to the error. NOTE: `err` is an Error instance, which KFLogger's
+        // key-based redactor does NOT scrub (it only redacts credential-shaped
+        // keys on plain objects) — so nothing credential-bearing may be
+        // attached to a logged error here.
+        this.logger.warn('Run-ownership check failed after retry (fetch/timeout error)', { err: retryErr });
+        // Network error, timeout/abort survived the retry — the lookup never
+        // completed, so it says nothing about the run (runownership-1-2).
+        return { org: null, authoritative: false };
+      }
+    }
+
+    try {
       if (resp.status === 404) {
         this.discardBody(resp);
         // Run does not exist yet — cache with the short negative TTL. Capture `now`
@@ -477,18 +562,28 @@ export class RunOwnershipService {
       // A contract-violating body is svc drift, not evidence about the caller.
       return { org, authoritative: org !== null };
     } catch (err) {
-      // Keep the logged surface minimal: never attach the token or full URL to
-      // the error. NOTE: `err` is an Error instance, which KFLogger's key-based
-      // redactor does NOT scrub (it only redacts credential-shaped keys on plain
-      // objects) — so nothing credential-bearing may be attached to a logged
-      // error here.
-      this.logger.warn('Run-ownership check failed (fetch/parse error)', { err });
-      // Network error, timeout/abort, or an unparseable body — the lookup never
-      // completed, so it says nothing about the run (runownership-1-2).
+      this.logger.warn('Run-ownership check failed (response parse error)', { err });
+      // An unparseable body — the lookup never completed, so it says nothing
+      // about the run (runownership-1-2). NOT retried: svc DID respond, so
+      // this is a body-contract problem, not a dropped packet.
       return { org: null, authoritative: false };
+    }
+  }
+
+  /** Single fetch attempt bounded by `timeoutMs`. Throws on network error, DNS
+   * failure, or abort/timeout — never on a resolved non-2xx response. */
+  private async attemptFetch(url: string, headers: Record<string, string>): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      return await fetch(url, { method: 'GET', headers, signal: controller.signal });
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  private delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   /**

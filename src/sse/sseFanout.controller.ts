@@ -3,7 +3,7 @@ import type { Request, Response } from 'express';
 import { PermissionENUM } from '@kineticflux/shared-dto/enums/permission.enum';
 import { SseAuthGuard, type AuthenticatedRequest } from '../auth/auth.guard.js';
 import { evaluateUserPermissions } from '../auth/permissionEvaluator.js';
-import { RunOwnershipRateLimitedError, RunOwnershipService } from './runOwnership.service.js';
+import { RunOwnershipRateLimitedError, RunOwnershipUnavailableError, RunOwnershipService } from './runOwnership.service.js';
 import { SseFanoutService } from './sseFanout.service.js';
 
 @Controller('organizations/:orgId/runs/:flowRunId/events')
@@ -49,6 +49,14 @@ export class SseFanoutController {
     // probing non-owned run UUIDs), surface a distinguishable 429 with Retry-After
     // — NOT a 403 that a client cannot tell apart from a real authz denial — so
     // the browser's EventSource backs off instead of hammering the retry loop.
+    // RES-SSE-2: an svc outage (network error/timeout/non-2xx — anything the
+    // lookup could not answer AUTHORITATIVELY) used to collapse to the SAME
+    // fail-closed `null` as a genuine "not your run" denial, so callers saw an
+    // identical 403 either way. RunOwnershipUnavailableError is a DISTINCT
+    // "retry later" signal — surfaced as 503 + Retry-After, mirroring the
+    // RunOwnershipRateLimitedError -> 429 pattern just below — so the browser's
+    // EventSource backs off instead of treating a transient svc blip as a
+    // permanent authorization denial.
     let runOrg: string | null;
     try {
       runOrg = await this.runOwnership.getRunOrg(flowRunId, requestId, orgId, user.userId);
@@ -56,6 +64,10 @@ export class SseFanoutController {
       if (err instanceof RunOwnershipRateLimitedError) {
         res.setHeader('Retry-After', String(err.retryAfterSeconds));
         throw new HttpException('Too Many Requests', HttpStatus.TOO_MANY_REQUESTS);
+      }
+      if (err instanceof RunOwnershipUnavailableError) {
+        res.setHeader('Retry-After', String(err.retryAfterSeconds));
+        throw new HttpException('Service Unavailable', HttpStatus.SERVICE_UNAVAILABLE);
       }
       throw err;
     }

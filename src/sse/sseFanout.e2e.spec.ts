@@ -12,7 +12,7 @@ import { SseFanoutController } from './sseFanout.controller.js';
 import { SseAuthGuard } from '../auth/auth.guard.js';
 import { TokenValidatorService } from '../auth/tokenValidator.service.js';
 import { buildJwtModuleOptions } from '../auth/jwtOptions.js';
-import { RunOwnershipRateLimitedError, RunOwnershipService } from './runOwnership.service.js';
+import { RunOwnershipRateLimitedError, RunOwnershipUnavailableError, RunOwnershipService } from './runOwnership.service.js';
 import { SseFanoutService } from './sseFanout.service.js';
 import { GlobalExceptionFilter } from '../httpException.filter.js';
 
@@ -132,13 +132,37 @@ describe('SseFanoutController (HTTP e2e — guard + pipe + RBAC + ownership)', (
     expect(fanout.subscribe).not.toHaveBeenCalled();
   });
 
-  it('403 when the run is unknown (ownership returns null)', async () => {
+  it('403 when the run is genuinely unknown (ownership authoritatively resolves null)', async () => {
+    // getRunOrg resolving null (not throwing) means svc answered AUTHORITATIVELY
+    // that no such run exists (a real 404) — this stays a 403, indistinguishable
+    // from a real cross-org denial by design (both are legitimate "not yours").
     ownership.getRunOrg.mockResolvedValue(null);
     const token = await memberToken(ORG, [PermissionENUM.FLOW_READ]);
     await request(app.getHttpServer() as Server)
       .get(ROUTE(ORG, RUN))
       .set('Authorization', `Bearer ${token}`)
       .expect(403);
+    expect(fanout.subscribe).not.toHaveBeenCalled();
+  });
+
+  // ── RES-SSE-2: svc-outage 403 was indistinguishable from a real denial ───────
+  // Before this fix, a network error/timeout/non-2xx from svc's ownership
+  // endpoint ALSO resolved getRunOrg to `null`, so an svc outage 403'd new
+  // streams exactly like a genuine "not your run" denial. RunOwnershipService
+  // now throws RunOwnershipUnavailableError for that non-authoritative case
+  // instead of resolving null, and the controller must map it to a
+  // distinguishable 503 + Retry-After (mirroring the existing 429 pattern for
+  // RunOwnershipRateLimitedError below) so the browser's EventSource backs off
+  // and retries instead of treating this like a permanent authorization denial.
+  it('503 with Retry-After (NOT 403) when the ownership lookup could not be completed authoritatively (svc outage)', async () => {
+    ownership.getRunOrg.mockRejectedValueOnce(new RunOwnershipUnavailableError(5_000));
+    const token = await memberToken(ORG, [PermissionENUM.FLOW_READ]);
+    const resp = await request(app.getHttpServer() as Server)
+      .get(ROUTE(ORG, RUN))
+      .set('Authorization', `Bearer ${token}`)
+      .expect(503);
+    expect(resp.headers['retry-after']).toBe('5');
+    expect(ownership.getRunOrg).toHaveBeenCalledWith(RUN, undefined, ORG, 'user-1');
     expect(fanout.subscribe).not.toHaveBeenCalled();
   });
 

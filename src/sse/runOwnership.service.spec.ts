@@ -2,7 +2,7 @@ import { createHash, createHmac } from 'node:crypto';
 import type { KFLogger } from '@kineticflux/logger';
 import { KFLoggerMock } from '@kineticflux/logger/testing';
 import { internalHmacCanonicalStringV2 } from '@kineticflux/shared-dto/network';
-import { RunOwnershipRateLimitedError, RunOwnershipService } from './runOwnership.service.js';
+import { RunOwnershipRateLimitedError, RunOwnershipUnavailableError, RunOwnershipService } from './runOwnership.service.js';
 
 /** Recorded calls at a given level (KFLoggerMock records instead of jest.fn stubs). */
 function callsAt(logger: KFLoggerMock, level: string) {
@@ -116,20 +116,65 @@ describe('RunOwnershipService', () => {
     await expect(service.getRunOrg(RUN)).resolves.toBeNull();
   });
 
-  it('fails closed (null) on a non-2xx response', async () => {
+  // RES-SSE-2: a non-2xx is svc actually answering (just not authoritatively
+  // about the run) — this throws RunOwnershipUnavailableError instead of
+  // failing closed to null, so the controller can map it to 503 (not 403).
+  // No retry: attemptFetch resolved fine, so exactly one fetch call.
+  it('RES-SSE-2: throws RunOwnershipUnavailableError on a non-2xx response (no retry — svc DID answer)', async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
-    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+    await expect(service.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('fails closed (null) on a network/fetch error', async () => {
-    fetchMock.mockRejectedValueOnce(new Error('ECONNREFUSED'));
-    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
-    expect(callsAt(logger, 'warn').length).toBeGreaterThan(0);
+  // RES-SSE-2: a network/fetch error gets exactly ONE bounded retry before
+  // failing closed — both attempts reject here, so two fetch calls total.
+  it('RES-SSE-2: throws RunOwnershipUnavailableError on a network/fetch error after the one bounded retry', async () => {
+    process.env.SVC_RUN_OWNER_RETRY_DELAY_MS = '1';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockRejectedValue(new Error('ECONNREFUSED'));
+
+    await expect(s.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(callsAt(logger, 'warn').length).toBeGreaterThanOrEqual(2);
+
+    delete process.env.SVC_RUN_OWNER_RETRY_DELAY_MS;
   });
 
-  it('fails closed (null) when the body has no string organizationId', async () => {
+  // RES-SSE-2: svc DID respond with a 200 — a malformed body is a body-contract
+  // problem, not a dropped packet, so this is NOT retried (one fetch call).
+  it('RES-SSE-2: throws RunOwnershipUnavailableError when the body has no string organizationId (no retry)', async () => {
     fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: 123 }) });
-    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+    await expect(service.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('RES-SSE-2: a network error that succeeds on the ONE bounded retry resolves normally (no throw)', async () => {
+    process.env.SVC_RUN_OWNER_RETRY_DELAY_MS = '1';
+    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    fetchMock.mockRejectedValueOnce(new Error('ECONNRESET')).mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+
+    await expect(s.getRunOrg(RUN)).resolves.toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    delete process.env.SVC_RUN_OWNER_RETRY_DELAY_MS;
+  });
+
+  it('RES-SSE-2: RunOwnershipUnavailableError.retryAfterSeconds rounds ms up to whole seconds (min 1)', () => {
+    expect(new RunOwnershipUnavailableError(5_000).retryAfterSeconds).toBe(5);
+    expect(new RunOwnershipUnavailableError(1).retryAfterSeconds).toBe(1);
+    expect(new RunOwnershipUnavailableError(2_500).retryAfterSeconds).toBe(3);
+  });
+
+  it('RES-SSE-2: a non-authoritative outcome is NOT cached — the very next lookup for the same run fetches again', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 503, json: () => Promise.resolve({}) });
+    await expect(service.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+
+    // If the failure had been cached (like a real 404 negative hit), this
+    // second call would short-circuit at the cache check and never call
+    // fetch again — asserting the call count catches that regression.
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    await expect(service.getRunOrg(RUN)).resolves.toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('fails closed (null) and does NOT fetch when SVC_INTERNAL_URL/TOKEN are unset', async () => {
@@ -140,18 +185,23 @@ describe('RunOwnershipService', () => {
     expect(callsAt(logger, 'error').length).toBeGreaterThan(0);
   });
 
-  it('aborts the request after the configured timeout', async () => {
+  it('aborts the request after the configured timeout, retries once, and throws RunOwnershipUnavailableError when the retry also times out', async () => {
     process.env.SVC_INTERNAL_TIMEOUT_MS = '10';
+    process.env.SVC_RUN_OWNER_RETRY_DELAY_MS = '1';
     const slowService = new RunOwnershipService(logger as unknown as KFLogger);
-    // Resolve only when the signal fires abort, mimicking fetch honoring AbortController.
-    fetchMock.mockImplementationOnce(
+    // Resolve only when the signal fires abort, mimicking fetch honoring
+    // AbortController. Not "Once" — RES-SSE-2's retry means BOTH attempts
+    // must honor the same behavior for this test to exercise the full path.
+    fetchMock.mockImplementation(
       (_url, init) =>
         new Promise<MockResponse>((_resolve, reject) => {
           init.signal.addEventListener('abort', () => reject(new Error('aborted')));
         }),
     );
-    await expect(slowService.getRunOrg(RUN)).resolves.toBeNull();
+    await expect(slowService.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     delete process.env.SVC_INTERNAL_TIMEOUT_MS;
+    delete process.env.SVC_RUN_OWNER_RETRY_DELAY_MS;
   });
 
   // ── OWN-1: in-memory TTL cache ────────────────────────────────────────────
@@ -261,7 +311,7 @@ describe('RunOwnershipService', () => {
 
   it('OWN-4/SEC-2: logs a specific warn message on 401 (clock skew / token mismatch)', async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 401, json: () => Promise.resolve({}) });
-    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+    await expect(service.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
     expect(callsAt(logger, 'warn')).toContainEqual(expect.objectContaining({ message: expect.stringContaining('clock skew') as string, meta: expect.objectContaining({ status: 401 }) as unknown }));
     // Must NOT log the generic non-2xx message for 401
     expect(callsAt(logger, 'warn')).not.toContainEqual(expect.objectContaining({ message: 'Run-ownership check returned non-2xx' }));
@@ -269,7 +319,7 @@ describe('RunOwnershipService', () => {
 
   it('OWN-4: logs generic non-2xx warn for non-401 errors (e.g. 500)', async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
-    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+    await expect(service.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
     expect(callsAt(logger, 'warn')).toContainEqual(expect.objectContaining({ message: 'Run-ownership check returned non-2xx', meta: expect.objectContaining({ status: 500 }) as unknown }));
   });
 
@@ -758,52 +808,54 @@ describe('RunOwnershipService', () => {
   // AFTER svc recovered. Only an AUTHORITATIVE answer (404, or a 200 naming a
   // different org) is evidence about the caller; everything else is infra.
 
-  it('runownership-1-2: an svc 5xx does NOT consume the miss budget', async () => {
+  it('runownership-1-2: an svc 5xx does NOT consume the miss budget (RES-SSE-2: now throws instead of resolving null)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
     const s = new RunOwnershipService(logger as unknown as KFLogger);
     fetchMock.mockResolvedValue({ ok: false, status: 503, json: () => Promise.resolve({}) });
 
     for (let i = 0; i < 5; i++) {
-      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).resolves.toBeNull();
+      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
     }
     expect(fetchMock).toHaveBeenCalledTimes(5);
 
     delete process.env.SVC_RUN_OWNER_MAX_MISSES;
   });
 
-  it('runownership-1-2: a network/fetch error does NOT consume the miss budget', async () => {
+  it('runownership-1-2: a network/fetch error does NOT consume the miss budget (RES-SSE-2: now throws; each miss retries once)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
+    process.env.SVC_RUN_OWNER_RETRY_DELAY_MS = '1';
     const s = new RunOwnershipService(logger as unknown as KFLogger);
     fetchMock.mockRejectedValue(new Error('ECONNREFUSED'));
 
     for (let i = 0; i < 5; i++) {
-      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).resolves.toBeNull();
+      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
     }
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(10); // 2 attempts (1 bounded retry) per distinct miss
 
     delete process.env.SVC_RUN_OWNER_MAX_MISSES;
+    delete process.env.SVC_RUN_OWNER_RETRY_DELAY_MS;
   });
 
-  it('runownership-1-2: a 401 (internal-token mismatch / clock skew) does NOT consume the miss budget', async () => {
+  it('runownership-1-2: a 401 (internal-token mismatch / clock skew) does NOT consume the miss budget (RES-SSE-2: now throws instead of resolving null)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
     const s = new RunOwnershipService(logger as unknown as KFLogger);
     fetchMock.mockResolvedValue({ ok: false, status: 401, json: () => Promise.resolve({}) });
 
     for (let i = 0; i < 5; i++) {
-      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).resolves.toBeNull();
+      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
     }
     expect(fetchMock).toHaveBeenCalledTimes(5);
 
     delete process.env.SVC_RUN_OWNER_MAX_MISSES;
   });
 
-  it('runownership-1-2: a 200 with a malformed body (svc schema drift) does NOT consume the miss budget', async () => {
+  it('runownership-1-2: a 200 with a malformed body (svc schema drift) does NOT consume the miss budget (RES-SSE-2: now throws instead of resolving null)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
     const s = new RunOwnershipService(logger as unknown as KFLogger);
     fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: 123 }) });
 
     for (let i = 0; i < 5; i++) {
-      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).resolves.toBeNull();
+      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'viewer')).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
     }
     expect(fetchMock).toHaveBeenCalledTimes(5);
 
@@ -814,10 +866,10 @@ describe('RunOwnershipService', () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
     const s = new RunOwnershipService(logger as unknown as KFLogger);
 
-    // Three free infra failures...
+    // Three free infra failures (RES-SSE-2: now throws instead of resolving null)...
     fetchMock.mockResolvedValue({ ok: false, status: 502, json: () => Promise.resolve({}) });
     for (let i = 0; i < 3; i++) {
-      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'prober')).resolves.toBeNull();
+      await expect(s.getRunOrg(runUuid(i), undefined, ORG, 'prober')).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
     }
     // ...then real probes, which still exhaust the budget on schedule.
     fetchMock.mockResolvedValue(notFound());
@@ -857,7 +909,7 @@ describe('RunOwnershipService', () => {
   it('runownership-1-3: cancels the unread response body on a non-2xx', async () => {
     const cancel = jest.fn<Promise<void>, []>().mockResolvedValue(undefined);
     fetchMock.mockResolvedValueOnce({ ok: false, status: 500, body: { cancel }, json: () => Promise.resolve({}) });
-    await expect(service.getRunOrg(RUN)).resolves.toBeNull();
+    await expect(service.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
