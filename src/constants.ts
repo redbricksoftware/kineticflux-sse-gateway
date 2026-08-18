@@ -44,3 +44,32 @@ export const SSE_LIVE_CONNECTIONS_KEY_PREFIX = 'sse:live:';
 export function sseLiveConnectionsKey(orgId: string): string {
   return `${SSE_LIVE_CONNECTIONS_KEY_PREFIX}${orgId}`;
 }
+
+/**
+ * RW-POLISH-sse-3: Redis key prefix for the run→org ownership cache entry
+ * (moved from a per-instance in-memory Map — see RunOwnershipService for the
+ * multi-replica-parity rationale). Value is a JSON-encoded
+ * `{ kind: 'org', org } | { kind: 'unavailable' }` payload; the three TTL
+ * tiers (positive / real-404-negative / infra-unavailable) are applied
+ * natively via Redis `PX` at write time, so no JS-side expiry bookkeeping is
+ * needed on read.
+ */
+export const SSE_OWNER_CACHE_KEY_PREFIX = 'sse:ownerCache:';
+
+export function sseOwnerCacheKey(flowRunId: string): string {
+  return `${SSE_OWNER_CACHE_KEY_PREFIX}${flowRunId}`;
+}
+
+/**
+ * RW-POLISH-sse-3: Redis key prefix (base, pre-window-bucket-suffix) for the
+ * per-(org,user) ownership miss-rate limiter (SSE-GW-7). RunOwnershipService
+ * appends a fixed-window bucket number at charge time (`<base>:<bucket>`) —
+ * see `RunOwnershipService.chargeMissAndGate` — so each rate-limit window gets
+ * its own permanently-unique key: a stale key from an expired window can never
+ * collide with (or have a refund misapplied into) the current window's key.
+ */
+export const SSE_OWNER_MISS_KEY_PREFIX = 'sse:ownerMiss:';
+
+export function sseOwnerMissBaseKey(orgId: string, userId?: string): string {
+  return userId ? `${SSE_OWNER_MISS_KEY_PREFIX}${orgId}:${userId}` : `${SSE_OWNER_MISS_KEY_PREFIX}${orgId}`;
+}

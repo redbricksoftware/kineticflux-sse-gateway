@@ -39,13 +39,11 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env, logger?: B
   validateNumericEnv('SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS', env.SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS, 15_000);
   validateNumericEnv('SVC_RUN_OWNER_MAX_MISSES', env.SVC_RUN_OWNER_MAX_MISSES, 20);
   validateNumericEnv('SVC_RUN_OWNER_MISS_WINDOW_MS', env.SVC_RUN_OWNER_MISS_WINDOW_MS, 60_000);
-  // SSE-SEC-005: the ownership cache hard cap was read via parseNumericEnv at
-  // runtime but missing from this list — a typo silently fell back to the
-  // default instead of failing boot like every sibling tuning env.
-  validateNumericEnv('SVC_RUN_OWNER_CACHE_MAX_SIZE', env.SVC_RUN_OWNER_CACHE_MAX_SIZE, 10_000);
-  // SSE-SEC-004: mirrors the cache hard cap for the missCounters map (sweep +
-  // hard-cap eviction added in runOwnership.service.ts).
-  validateNumericEnv('SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE', env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE, 10_000);
+  // RW-POLISH-sse-3: SVC_RUN_OWNER_CACHE_MAX_SIZE / SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE
+  // (SSE-SEC-005 / SSE-SEC-004) were hard caps on the ownership cache's and the
+  // miss-rate limiter's per-process in-memory Maps. Both are now Redis-backed
+  // (runOwnership.service.ts) — Redis TTL governs key lifetime natively, so
+  // there is no JS-side Map to bound and these envs no longer apply.
   // Class-expansion of SSE-SEC-005: the only other numeric tuning env using a
   // silent-fallback Number(...) pattern with no boot validation (redisClients.provider.ts).
   validateNumericEnv('SSE_REDIS_COMMAND_TIMEOUT_MS', env.SSE_REDIS_COMMAND_TIMEOUT_MS, 5000);

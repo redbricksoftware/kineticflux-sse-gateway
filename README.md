@@ -43,13 +43,11 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `SVC_HEALTH_TIMEOUT_MS` | no | `1500` | Timeout (ms) for `/ready`'s svc-reachability probe (`GET SVC_INTERNAL_URL/health` — svc's public liveness endpoint, RES-SSE-3) |
 | `SHUTDOWN_DRAIN_MS` | no | `4000` | Bounded grace window (ms) `beforeApplicationShutdown` waits for open SSE streams to close naturally after the `gateway-shutdown` broadcast, before Nest's `forceCloseConnections` backstop takes over (RES-SSE-4a) |
 | `MAX_TOTAL_CONNECTIONS` | no | `2000` | Process-wide soft ceiling on concurrent SSE connections (in-process counter, checked alongside — and before — the per-org cap) — `429 too_many_connections` over the limit (RES-SSE-4b) |
-| `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms) |
-| `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (real 404, run genuinely does not exist) ownership cache TTL (ms) |
-| `SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS` | no | `15000` | TTL (ms) for the cached "svc unreachable" ownership marker — deliberately WIDER than the real-404 TTL above, so a sustained svc outage doesn't drive a fresh HMAC-signed fetch on every reconnect for the same run (RES-SSE-3) |
-| `SVC_RUN_OWNER_CACHE_MAX_SIZE` | no | `10000` | Hard cap on the run→org ownership cache (sweep-expired-then-clear eviction, `storeCache`) |
-| `SVC_RUN_OWNER_MAX_MISSES` | no | `20` | Per-org cap on ownership cache-misses per window before getRunOrg short-circuits to 403 (miss-rate limiter) |
-| `SVC_RUN_OWNER_MISS_WINDOW_MS` | no | `60000` | Fixed window (ms, anchored at first miss) for the per-org `SVC_RUN_OWNER_MAX_MISSES` counter |
-| `SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE` | no | `10000` | Hard cap on the per-(org,user) miss-rate-limiter counter map (same sweep-then-clear eviction as the cache, SSE-SEC-004) |
+| `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms). Redis-backed (RW-POLISH-sse-3), shared across every gateway replica |
+| `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (real 404, run genuinely does not exist) ownership cache TTL (ms). Redis-backed, shared across replicas |
+| `SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS` | no | `15000` | TTL (ms) for the cached "svc unreachable" ownership marker — deliberately WIDER than the real-404 TTL above, so a sustained svc outage doesn't drive a fresh HMAC-signed fetch on every reconnect for the same run (RES-SSE-3). Redis-backed, shared across replicas |
+| `SVC_RUN_OWNER_MAX_MISSES` | no | `20` | Per-(org,user) cap on ownership cache-misses per fixed window before getRunOrg short-circuits to 429 (SSE-GW-7 miss-rate limiter). Redis-backed (RW-POLISH-sse-3): the budget is now shared across every gateway replica instead of N×`SVC_RUN_OWNER_MAX_MISSES` per replica |
+| `SVC_RUN_OWNER_MISS_WINDOW_MS` | no | `60000` | Fixed window (ms) for the per-(org,user) `SVC_RUN_OWNER_MAX_MISSES` counter. Windows are FIXED, globally-aligned buckets (`floor(now / SVC_RUN_OWNER_MISS_WINDOW_MS)`), not a per-identity rolling window — the standard fixed-window-counter tradeoff, in exchange for the counter living in Redis and being trivially safe to refund across window rollovers (RW-POLISH-sse-3) |
 | `NODE_ENV` | — | — | `development` relaxes JWT/URL/CORS validation + enables dev secret default |
 
 See `.env.example` for local-dev placeholder values.

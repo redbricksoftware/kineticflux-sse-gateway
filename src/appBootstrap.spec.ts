@@ -76,34 +76,11 @@ describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
     ).not.toThrow();
   });
 
-  // SSE-SEC-005: SVC_RUN_OWNER_CACHE_MAX_SIZE was read via parseNumericEnv at
-  // runtime but was absent from the boot-validation list, so a typo'd value
-  // silently fell back to the default instead of failing boot.
-  it('throws on a bad SVC_RUN_OWNER_CACHE_MAX_SIZE even when the required vars are present (SSE-SEC-005)', () => {
-    expect(() =>
-      validateBootEnv({
-        NODE_ENV: 'production',
-        SVC_INTERNAL_URL: 'https://svc.internal:3000',
-        SVC_INTERNAL_TOKEN: 'tok',
-        JWT_ACCESS_SECRET: 'a'.repeat(48),
-        SVC_RUN_OWNER_CACHE_MAX_SIZE: 'not-a-number',
-      }),
-    ).toThrow(/SVC_RUN_OWNER_CACHE_MAX_SIZE/);
-  });
-
-  // SSE-SEC-004 class-expansion: the missCounters hard cap gets the same
-  // env-overridable, boot-validated treatment as the cache hard cap.
-  it('throws on a bad SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE even when the required vars are present (SSE-SEC-004)', () => {
-    expect(() =>
-      validateBootEnv({
-        NODE_ENV: 'production',
-        SVC_INTERNAL_URL: 'https://svc.internal:3000',
-        SVC_INTERNAL_TOKEN: 'tok',
-        JWT_ACCESS_SECRET: 'a'.repeat(48),
-        SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE: 'not-a-number',
-      }),
-    ).toThrow(/SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE/);
-  });
+  // RW-POLISH-sse-3: SVC_RUN_OWNER_CACHE_MAX_SIZE / SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE
+  // (formerly boot-validated here, SSE-SEC-005 / SSE-SEC-004) were hard caps on
+  // the ownership cache's and miss-rate limiter's per-process in-memory Maps.
+  // Both moved to Redis (runOwnership.service.ts) — Redis TTL governs key
+  // lifetime natively, so these envs and their boot validation no longer apply.
 
   // Class-expansion: SSE_REDIS_COMMAND_TIMEOUT_MS (redisClients.provider.ts) was
   // the one other numeric tuning env using a silent-fallback `Number(...)` +

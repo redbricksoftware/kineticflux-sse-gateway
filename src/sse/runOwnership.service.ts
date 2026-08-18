@@ -1,8 +1,11 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
+import type { Redis } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
 import { internalHmacCanonicalStringV2 } from '@kineticflux/shared-dto/network';
 import { parseNumericEnv } from '../bootValidation.js';
+import { COMMAND_REDIS } from '../redis/tokens.js';
+import { sseOwnerCacheKey, sseOwnerMissBaseKey } from '../constants.js';
 
 /**
  * Resolves a flow run's owning organizationId so the SSE controller can gate
@@ -23,40 +26,40 @@ import { parseNumericEnv } from '../bootValidation.js';
  *
  * Fails CLOSED: any misconfiguration, network error, non-2xx, or unparseable
  * body resolves to `null` (treated as "not owned" by the controller → 403).
- */
-
-/**
- * Shape for entries in the in-memory ownership cache.
  *
- * RES-SSE-3: a cache-miss lookup that could not be completed AUTHORITATIVELY
- * (network error/timeout, svc non-2xx, contract-violating body) is now ALSO
- * cached — as an 'unavailable' marker with its own (wider) TTL — instead of
- * driving a fresh HMAC-signed svc call on every single connection attempt
- * during an outage. An 'org' entry is svc's definitive answer (a real org, or
- * null for a real 404); an 'unavailable' entry carries no org at all, since
- * it says nothing about the run — only that the last lookup couldn't
- * complete. See `storeUnavailable` / the cache-read branch in `getRunOrg`.
+ * RW-POLISH-sse-3 — Redis-backed cache + miss-rate limiter (multi-replica
+ * parity): both the ownership cache and the SSE-GW-7 anti-probing miss
+ * counter used to be per-process in-memory Maps, so N gateway replicas meant
+ * N independent caches and an effective N×maxMissesPerWindow budget per user.
+ * Both now live in Redis via the shared COMMAND_REDIS client (the same
+ * finite-retry, timeout-bounded connection OrgSlotAccountingService uses),
+ * so every replica shares one cache and one budget. FAILS OPEN on any Redis
+ * error — mirroring OrgSlotAccountingService's fail-open shape exactly: a
+ * Redis blip must never make ownership checks WORSE than before this cache/
+ * limiter existed (a cache-read failure degrades to "cache miss, fetch from
+ * svc"; a miss-gate failure degrades to "allow, unenforced for this call").
+ * The local in-flight coalescing map (`inflight`, SSE-PERF-005) stays
+ * per-process by design — it is a same-tick optimization to collapse
+ * concurrent callers of the SAME instance onto one svc fetch, not a
+ * correctness/security control, so nothing is lost by not distributing it.
  */
-type CacheEntry = { kind: 'org'; org: string | null; expiresAt: number } | { kind: 'unavailable'; expiresAt: number };
 
-/** Per-(org,user) miss-counter entry for the SSE-GW-7 rate-limiter. */
-interface MissCounter {
-  /** Everything charged against this window: settled misses PLUS in-flight holds. */
-  count: number;
-  /** The subset of `count` still in flight — holds not yet settled or refunded. */
-  provisional: number;
-  windowStart: number;
-}
+/** Per-flowRunId cache payload persisted as a JSON string in Redis. */
+type CachePayload = { kind: 'org'; org: string | null } | { kind: 'unavailable' };
 
 /**
- * runownership-1-1: receipt for a provisional charge, redeemed exactly once by
- * `settleCharge`. It pins the counter OBJECT and its window so a hold taken in
- * one window can never be settled against a later one.
+ * RW-POLISH-sse-3: receipt for a miss-rate charge, redeemed exactly once by
+ * `refundMiss`. `bucketKey` is the FULL Redis key for one fixed rate-limit
+ * window (`<base>:<bucket>`, see `sseOwnerMissBaseKey` / `chargeMissAndGate`)
+ * — each window gets its own permanently-unique key, so a refund can never be
+ * misapplied into a LATER window's counter (the hazard the old in-memory
+ * design closed via JS object identity — see `chargeMissAndGate`'s doc for
+ * why bucketed keys make that unnecessary here). `undefined` (not this type)
+ * signals a fail-opened charge — nothing was recorded, so there is nothing to
+ * refund.
  */
 interface MissHold {
-  key: string;
-  entry: MissCounter;
-  windowStart: number;
+  bucketKey: string;
 }
 
 /**
@@ -175,11 +178,6 @@ export class RunOwnershipService {
    */
   private readonly infraNegCacheTtlMs = parseNumericEnv('SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS', 15_000);
 
-  /** Cap to bound memory usage in long-running gateway processes.
-   * Env-overridable (SVC_RUN_OWNER_CACHE_MAX_SIZE) so the hard cap is tunable
-   * and testable. */
-  private readonly cacheMaxSize = parseNumericEnv('SVC_RUN_OWNER_CACHE_MAX_SIZE', 10_000);
-
   // SSE-GW-7: Ownership-miss rate limiter. Purpose: cap how many cache-miss svc
   // calls a single authenticated user can drive by probing distinct non-owned /
   // non-existent run UUIDs within a fixed window (the 5s negative TTL means each
@@ -203,36 +201,31 @@ export class RunOwnershipService {
   //     legitimate viewers lasting up to a window past recovery. See
   //     `OwnerLookup.authoritative`.
   //
-  // runownership-1-1 (gate/charge TOCTOU): (2) used to be implemented by charging
-  // only AFTER the fetch settled, which left the gate a pure read. N parallel
-  // lookups for N DISTINCT runs therefore all passed a gate none of them had
-  // paid for — the single-flight map below only collapses SAME-run lookups — so
-  // the budget bounded sequential probing only and a burst drove unbounded
-  // HMAC-signed svc calls in one window. The gate now takes a PROVISIONAL hold
-  // in the same synchronous step (no await between the check and the charge, so
-  // the pair is atomic), and the hold is REFUNDED when the lookup turns out to
-  // be own-org or infra — which keeps (2) and (3) intact. A hold also bounds
-  // per-user CONCURRENCY at maxMissesPerWindow, which is what keeps a probe
-  // flood in check during an svc outage when (3) makes every failure free.
+  // RW-POLISH-sse-3 (Redis, multi-replica parity): the counter is now a FIXED
+  // time-window counter keyed `<base>:<bucket>` (bucket = floor(now /
+  // missWindowMs)) in Redis, incremented via atomic INCR. Redis's own
+  // single-threaded command execution serializes concurrent INCRs across the
+  // ENTIRE fleet — closing the exact TOCTOU the old design's synchronous JS
+  // "provisional hold in the same tick as the gate check" existed to solve
+  // (runownership-1-1), and doing it CORRECTLY across replicas instead of only
+  // within one process. A charge later found to be non-chargeable (own-org
+  // resolution, or an infra failure — see `isChargeableMiss`) is refunded via
+  // DECR on the SAME bucket key; because each fixed window gets a permanently
+  // distinct key, a refund can NEVER be misapplied into a later window's live
+  // counter (the "rollover accounting" hazard the old design closed via JS
+  // object identity — see `refundMiss`).
   //
-  // This counter is in-process only — multi-replica deployments do not aggregate
-  // across instances, so the effective cap is N×maxMissesPerWindow per user for N
-  // replicas. Unlike this limiter, the per-org SSE *connection* cap is
-  // Redis-backed (OrgSlotAccountingService ZSET) and therefore cluster-global;
-  // the per-instance miss limiter is an accepted advisory approximation (moving
-  // it to a Redis INCR+EXPIRE would unify the two scopes).
+  // Simplification versus the old in-memory design: the old `missGateRemainingMs`
+  // returned a SHORT Retry-After (~one fetch timeout) when a denial was caused
+  // purely by in-flight (not-yet-settled) holds, versus the full window when
+  // caused by genuinely spent budget — distinguishing "provisional" from
+  // "settled" misses. A fixed Redis counter does not track that distinction
+  // (doing so would need a Lua script or a second counter for one UX nicety);
+  // every denial here returns the time remaining until the CURRENT bucket
+  // closes. This is a deliberate, accepted simplification — a valid, if
+  // sometimes conservative, Retry-After — not a correctness gap.
   private readonly maxMissesPerWindow = parseNumericEnv('SVC_RUN_OWNER_MAX_MISSES', 20);
   private readonly missWindowMs = parseNumericEnv('SVC_RUN_OWNER_MISS_WINDOW_MS', 60_000);
-  /** `${orgId}\n${userId}` → { count, windowStart }. Same-key resets happen in
-   * place on window rollover; cross-key eviction is handled by chargeMiss's
-   * sweep + hard-cap (SSE-SEC-004), mirroring storeCache below. */
-  private readonly missCounters = new Map<string, MissCounter>();
-  /** Cap to bound missCounters memory in long-running gateway processes.
-   * Env-overridable (SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE), mirroring cacheMaxSize. */
-  private readonly missCounterMaxSize = parseNumericEnv('SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE', 10_000);
-
-  /** In-memory TTL cache: flowRunId → { org, expiresAt }. */
-  private readonly cache = new Map<string, CacheEntry>();
 
   /**
    * SSE-PERF-005: in-flight ownership lookups, keyed by flowRunId. When several
@@ -242,124 +235,96 @@ export class RunOwnershipService {
    * HMAC-signed svc call — collapsing an N-way fan-out to one request and
    * charging the per-org miss-rate limiter once per distinct fetch, not once per
    * viewer (which previously let a burst of legitimate concurrent viewers burn
-   * the miss budget and get spuriously 403'd).
+   * the miss budget and get spuriously 403'd). Deliberately kept per-process
+   * (NOT moved to Redis, RW-POLISH-sse-3): it is a same-tick fan-in optimization
+   * for concurrent callers of THIS instance, not a correctness or security
+   * control — nothing is lost by not distributing it, and distributing it would
+   * need cross-process promise sharing, which Redis cannot express directly.
    */
   private readonly inflight = new Map<string, Promise<string | null>>();
 
-  constructor(private readonly logger: KFLogger) {}
-
-  /** Current number of cached ownership entries (memory-bounding observability). */
-  get cacheEntryCount(): number {
-    return this.cache.size;
-  }
-
-  /** Current number of miss-counter entries (memory-bounding observability, SSE-SEC-004). */
-  get missCounterEntryCount(): number {
-    return this.missCounters.size;
-  }
+  constructor(
+    private readonly logger: KFLogger,
+    @Inject(COMMAND_REDIS) private readonly command: Redis,
+  ) {}
 
   /**
-   * SSE-GW-7: Per-(org,user) limiter key. Keying on the user — not just the org —
-   * ensures one member probing non-owned run UUIDs cannot exhaust the budget for
-   * their colleagues (SSE-SEC-006). userId is always present on an authenticated
-   * request; org-only is a defensive fallback for the (unused) no-user path.
+   * SSE-GW-7: Per-(org,user) limiter base key. Keying on the user — not just the
+   * org — ensures one member probing non-owned run UUIDs cannot exhaust the
+   * budget for their colleagues (SSE-SEC-006). userId is always present on an
+   * authenticated request; org-only is a defensive fallback for the (unused)
+   * no-user path.
    */
   private missKey(orgId: string, userId?: string): string {
-    return userId ? `${orgId}\n${userId}` : orgId;
+    return sseOwnerMissBaseKey(orgId, userId);
   }
 
   /**
-   * SSE-GW-7 gate (pure — does NOT mutate the counter). Returns the number of ms
-   * the caller should wait if the key is already at/over the miss cap (caller
-   * must short-circuit and signal 429), or `null` if a fetch is allowed.
-   * Charging is done by `chargeProvisional` immediately after a passing gate.
+   * RW-POLISH-sse-3: atomically gate-and-charge one miss-rate slot for `baseKey`
+   * against the CURRENT fixed window (bucket = floor(now / missWindowMs)).
+   * INCR is atomic in Redis, so this correctly bounds a concurrent burst across
+   * every replica with no separate lock — see the class-header doc.
+   *
+   * Fails OPEN on any Redis error: the limiter is unenforced for this call
+   * (`hold: undefined`, nothing to refund later), mirroring
+   * OrgSlotAccountingService's fail-open shape. A Redis blip must never turn
+   * into a spurious 429 for a legitimate viewer.
    */
-  private missGateRemainingMs(key: string): number | null {
-    const entry = this.missCounters.get(key);
-    if (!entry) return null;
-    const elapsed = Date.now() - entry.windowStart;
-    if (elapsed >= this.missWindowMs) return null; // window rolled → allowed
-    if (entry.count < this.maxMissesPerWindow) return null; // under budget
-    const windowRemainingMs = this.missWindowMs - elapsed;
-    // runownership-1-1: when SETTLED misses alone are still under budget, the block
-    // comes from in-flight holds, which release within one fetch timeout. A
-    // whole-window Retry-After would be a lie that costs a legitimate viewer a
-    // minute for a queue that clears in seconds. Once real misses fill the
-    // budget the honest answer is the window remainder again.
-    const settled = entry.count - entry.provisional;
-    if (settled < this.maxMissesPerWindow) return Math.min(windowRemainingMs, this.timeoutMs);
-    return windowRemainingMs;
-  }
-
-  /**
-   * runownership-1-1: take a PROVISIONAL hold on the per-(org,user) budget, called in
-   * the same synchronous step as the gate that just passed. Returns a receipt
-   * that `settleCharge` redeems once the lookup resolves — converting the hold
-   * into a spent miss, or refunding it for own-org / infra outcomes.
-   *
-   * Charging up-front (rather than only after the fetch, as before) is what
-   * closes the burst: with no await between the gate read and this mutation,
-   * N parallel lookups cannot all observe the same unpaid budget.
-   *
-   * SSE-SEC-004: same-key window rollover resets the entry in place, but that
-   * left cross-key growth unbounded — a distinct (orgId,userId) counter, once
-   * created, was never removed. Before inserting a NEW/reset counter, sweep
-   * other entries whose window has fully elapsed.
-   *
-   * FIX-ROUND-1: at the hard cap after the sweep, evict exactly the SINGLE
-   * OLDEST entry (Map iteration order == insertion order for keys never
-   * re-.set() while still live — true here, since a live entry is only ever
-   * mutated in place) rather than clear()ing the whole map. Unlike
-   * `cache`/storeCache (a perf cache, safe to mass-evict), `missCounters` IS the
-   * security control — a clear() at cap let any single actor's flood-to-cap wipe
-   * every OTHER (org,user)'s in-progress throttle budget process-wide, including
-   * identities already sitting at their miss cap (a rate-limiter bypass).
-   * Evicting one entry per over-cap insert disturbs at most one other identity's
-   * budget per attacker miss.
-   */
-  private chargeProvisional(key: string): MissHold {
+  private async chargeMissAndGate(baseKey: string): Promise<{ ok: true; hold: MissHold | undefined } | { ok: false; retryAfterMs: number }> {
     const now = Date.now();
-    const entry = this.missCounters.get(key);
-    if (entry && now - entry.windowStart < this.missWindowMs) {
-      entry.count += 1;
-      entry.provisional += 1;
-      return { key, entry, windowStart: entry.windowStart };
-    }
-    // About to insert a new (or window-rolled) counter — sweep expired entries
-    // first to bound cross-key growth.
-    for (const [k, e] of this.missCounters) {
-      if (now - e.windowStart >= this.missWindowMs) {
-        this.missCounters.delete(k);
+    const bucket = Math.floor(now / this.missWindowMs);
+    const bucketKey = `${baseKey}:${bucket}`;
+    const remainingMs = (bucket + 1) * this.missWindowMs - now;
+    try {
+      const count = await this.command.incr(bucketKey);
+      if (count === 1) {
+        // First charge of this window's bucket — arm its TTL so a quiet
+        // (org,user) self-cleans instead of leaving a permanent Redis key.
+        await this.command.pexpire(bucketKey, this.missWindowMs);
       }
+      if (count > this.maxMissesPerWindow) {
+        // Denied — this call never actually consumes a slot; refund the
+        // increment immediately. Routed through refundMiss so the same
+        // "don't resurrect an expired key" guard applies uniformly.
+        await this.refundMiss({ bucketKey });
+        return { ok: false, retryAfterMs: remainingMs };
+      }
+      return { ok: true, hold: { bucketKey } };
+    } catch (err) {
+      this.logger.warn('Redis miss-rate gate/charge failed; fail-open (SSE-GW-7 unenforced for this call)', { key: bucketKey, err });
+      return { ok: true, hold: undefined };
     }
-    // Hard cap: if still at max after the sweep, evict only the single oldest
-    // entry — never a mass clear() (see FIX-ROUND-1 note above).
-    if (this.missCounters.size >= this.missCounterMaxSize) {
-      const oldestKey = this.missCounters.keys().next().value;
-      if (oldestKey !== undefined) this.missCounters.delete(oldestKey);
-    }
-    const fresh: MissCounter = { count: 1, provisional: 1, windowStart: now };
-    this.missCounters.set(key, fresh);
-    return { key, entry: fresh, windowStart: now };
   }
 
   /**
-   * runownership-1-1: redeem a hold taken by `chargeProvisional`. A chargeable
-   * outcome leaves the count spent; anything else refunds it.
+   * RW-POLISH-sse-3: redeem a hold taken by `chargeMissAndGate`. A `chargeable`
+   * outcome (see `isChargeableMiss`) leaves the count spent; anything else
+   * refunds it via DECR on the SAME bucket key the charge used.
    *
-   * The hold is DROPPED when its counter is no longer the live one for that key
-   * — the window rolled, or the entry was evicted by the hard cap. Refunding
-   * then would hand back budget the current window never spent, and settling
-   * then would charge it for a lookup that started before it existed. Both the
-   * object identity and the window are checked: identity alone is sufficient
-   * today (rollover replaces the object wholesale), but the windowStart check
-   * keeps this correct if rollover is ever changed to reset in place.
+   * Guarded by PTTL > 0: if the bucket key has already expired (the fetch that
+   * owned this hold took longer than the window), DECRing a non-existent Redis
+   * key would CREATE a new one at -1 with NO TTL — a permanent stray key. When
+   * the key is gone, its window already rolled over on its own; there is
+   * nothing to refund. Because each window's bucket key is permanently unique
+   * (never reused by a later window), this guard cannot skip a refund that
+   * still legitimately belongs to a live window, and a refund here can never
+   * be misapplied into a DIFFERENT (later) window's counter — unlike a shared
+   * per-identity key, which would need the old design's JS-object-identity
+   * fencing to avoid exactly that.
+   *
+   * `hold: undefined` (a fail-opened charge — see `chargeMissAndGate`) is a
+   * no-op: nothing was ever recorded, so there is nothing to refund.
    */
-  private settleCharge(hold: MissHold, chargeable: boolean): void {
-    const current = this.missCounters.get(hold.key);
-    if (current === undefined || current !== hold.entry || current.windowStart !== hold.windowStart) return;
-    current.provisional = Math.max(0, current.provisional - 1);
-    if (!chargeable) current.count = Math.max(0, current.count - 1);
+  private async refundMiss(hold: MissHold | undefined): Promise<void> {
+    if (!hold) return;
+    try {
+      const ttl = await this.command.pttl(hold.bucketKey);
+      if (ttl > 0) {
+        await this.command.decr(hold.bucketKey);
+      }
+    } catch (err) {
+      this.logger.warn('Redis miss-counter refund failed (fail-open — window will self-correct)', { key: hold.bucketKey, err });
+    }
   }
 
   /**
@@ -375,6 +340,65 @@ export class RunOwnershipService {
   }
 
   /**
+   * RW-POLISH-sse-3: read the Redis-backed ownership cache. Redis TTL enforces
+   * expiry natively (no JS-side `expiresAt` bookkeeping needed) — a `GET` past
+   * expiry simply returns `null`, which this treats identically to a fresh
+   * miss. Fails OPEN on any Redis error or malformed payload: treated as a
+   * cache miss (proceed to fetch from svc), matching "never worse than before
+   * this cache existed."
+   */
+  private async readCache(flowRunId: string): Promise<{ kind: 'org'; org: string | null } | { kind: 'unavailable'; remainingMs: number } | undefined> {
+    const key = sseOwnerCacheKey(flowRunId);
+    try {
+      const raw = await this.command.get(key);
+      if (raw === null) return undefined;
+      const parsed = JSON.parse(raw) as CachePayload;
+      if (parsed.kind === 'unavailable') {
+        const ttl = await this.command.pttl(key);
+        // RES-SSE-3: retryAfterMs reflects the REMAINING cache TTL so a
+        // well-behaved client backs off exactly as long as this entry is
+        // still live, not the fresh-failure default. A non-positive PTTL
+        // (the entry expired between GET and PTTL) falls back to the default.
+        return { kind: 'unavailable', remainingMs: ttl > 0 ? ttl : this.infraNegCacheTtlMs };
+      }
+      if (parsed.kind === 'org') return { kind: 'org', org: parsed.org };
+      return undefined;
+    } catch (err) {
+      this.logger.warn('Redis ownership-cache read failed; fail-open (treating as cache miss)', { flowRunId, err });
+      return undefined;
+    }
+  }
+
+  /**
+   * RW-POLISH-sse-3: writes one cache entry with a Redis-native `PX` expiry.
+   * Best-effort — a write failure is logged and swallowed (fail-open): the
+   * CALLER's own lookup already has its answer; only a FUTURE lookup would
+   * have benefited from this entry, and it will simply miss and re-fetch.
+   */
+  private async writeCache(flowRunId: string, payload: CachePayload, ttlMs: number): Promise<void> {
+    try {
+      await this.command.set(sseOwnerCacheKey(flowRunId), JSON.stringify(payload), 'PX', ttlMs);
+    } catch (err) {
+      this.logger.warn('Redis ownership-cache write failed; entry will not be cached (fail-open)', { flowRunId, err });
+    }
+  }
+
+  private storeCache(flowRunId: string, org: string | null, ttlMs: number): Promise<void> {
+    return this.writeCache(flowRunId, { kind: 'org', org }, ttlMs);
+  }
+
+  /**
+   * RES-SSE-3: inserts an 'unavailable' marker — a cache-miss lookup that
+   * could NOT be completed authoritatively. Replayed by the cache-read branch
+   * in `getRunOrg` as a fresh RunOwnershipUnavailableError, so repeated
+   * connection attempts during an svc outage get the fast 503 without a new
+   * network round trip each time.
+   */
+  private storeUnavailable(flowRunId: string, ttlMs: number): Promise<void> {
+    return this.writeCache(flowRunId, { kind: 'unavailable' }, ttlMs);
+  }
+
+  /**
    * Returns the run's organizationId, or `null` if the run authoritatively
    * does not exist (svc answered — a real 404). A lookup that could NOT be
    * completed authoritatively (RES-SSE-2 — network error/timeout, svc non-2xx,
@@ -382,7 +406,8 @@ export class RunOwnershipService {
    * of also collapsing to `null`, so the controller can tell "svc is down"
    * apart from "this run genuinely doesn't exist / isn't yours".
    *
-   * Results are cached: positive for `cacheTtlMs` (run→org is immutable),
+   * Results are cached IN REDIS (RW-POLISH-sse-3 — shared across every
+   * gateway replica): positive for `cacheTtlMs` (run→org is immutable),
    * negative for `negCacheTtlMs` so a not-yet-existing run isn't pinned.
    * RES-SSE-3: a non-authoritative outcome is ALSO cached, as a distinct
    * 'unavailable' marker with its own (wider) `infraNegCacheTtlMs` — so a
@@ -445,76 +470,26 @@ export class RunOwnershipService {
       return null;
     }
 
-    // OWN-1: check the in-memory cache before making a network call.
-    const cached = this.cache.get(flowRunId);
-    if (cached !== undefined && cached.expiresAt > Date.now()) {
-      if (cached.kind === 'unavailable') {
-        // RES-SSE-3: replay the "retry later" signal from cache — no fresh
-        // svc round trip. retryAfterMs is the REMAINING cache TTL (not the
-        // fresh-failure default) so the client backs off exactly as long as
-        // this entry is still live. Never charged to the miss-rate budget
-        // below: this returns before the gate/charge is even reached, mirroring
-        // how a fresh non-authoritative outcome is always free (isChargeableMiss).
-        throw new RunOwnershipUnavailableError(Math.max(0, cached.expiresAt - Date.now()));
-      }
-      return cached.org;
-    }
-
-    // SSE-PERF-005: coalesce concurrent misses for the same run. If a lookup is
-    // already in flight, await it instead of firing a duplicate svc call — and
-    // skip the miss-rate gate/charge below, so concurrent viewers of one run
-    // count as a single miss.
+    // SSE-PERF-005: coalesce concurrent lookups for the same run. If one is
+    // already in flight, await it instead of starting a duplicate.
+    //
+    // RW-POLISH-sse-3 ORDERING NOTE: the entire resolution below — cache read,
+    // miss-rate gate/charge, AND the svc fetch — is wrapped in ONE promise
+    // (`resolveOwnership`) and registered into `inflight` SYNCHRONOUSLY here,
+    // before anything is awaited. This matters now that the cache read is
+    // itself an async Redis call: checking `inflight` only AFTER awaiting the
+    // cache read (safe in the pre-Redis design, where the cache read was a
+    // synchronous Map lookup) would leave a race window wide enough for a
+    // concurrent burst to all miss the `inflight` entry and each fire an
+    // independent gate/charge + fetch. Registering synchronously closes it:
+    // calling `resolveOwnership(...)` starts its execution up to its own
+    // first internal await and returns a pending Promise immediately, so
+    // `inflight.set()` below runs in the SAME synchronous tick — a second
+    // concurrent `getRunOrg()` call for the same run is guaranteed to see it.
     const existing = this.inflight.get(flowRunId);
     if (existing) return existing;
 
-    // SSE-GW-7 gate: block a NEW cache-miss fetch only when the caller's
-    // per-(org,user) budget is ALREADY exhausted. Cache hits and coalesced
-    // in-flight callers never reach here.
-    //
-    // runownership-1-1: the gate and the provisional charge are ONE synchronous step
-    // — nothing between them awaits — so a parallel burst of distinct-run
-    // lookups is bounded by the budget instead of every caller reading the same
-    // unpaid counter. The hold is refunded below for own-org and infra
-    // outcomes, which is what keeps legitimate first views free
-    // (SSE-BUG-006/ARCH-007, runownership-1-2).
-    const missKey = orgId ? this.missKey(orgId, userId) : undefined;
-    let hold: MissHold | undefined;
-    if (missKey !== undefined) {
-      const remainingMs = this.missGateRemainingMs(missKey);
-      if (remainingMs !== null) {
-        this.logger.warn('Run-ownership miss-rate limit reached; suppressing fetch (SSE-GW-7)', {
-          orgId,
-          userId,
-          windowMs: this.missWindowMs,
-        });
-        // Distinct from the fail-closed null: signal a retry-able 429, not a 403.
-        throw new RunOwnershipRateLimitedError(remainingMs);
-      }
-      hold = this.chargeProvisional(missKey);
-    }
-
-    // The hold is settled on the in-flight promise, so it is redeemed exactly
-    // once per distinct fetch — not once per coalesced caller (SSE-PERF-005).
-    const lookup = this.fetchOwner(flowRunId, requestId, parsed, token).then(
-      (result) => {
-        if (hold !== undefined && orgId !== undefined) this.settleCharge(hold, this.isChargeableMiss(result, orgId));
-        // RES-SSE-2: settle the charge (a non-authoritative outcome is always
-        // refunded — see isChargeableMiss) BEFORE surfacing the distinguishable
-        // "unavailable" signal, so the anti-probing budget accounting above is
-        // unaffected by whether the caller ends up seeing a thrown error here.
-        if (!result.authoritative) {
-          throw new RunOwnershipUnavailableError(this.unavailableRetryAfterMs);
-        }
-        return result.org;
-      },
-      (err: unknown) => {
-        // fetchOwner catches its own failures, so this arm should be
-        // unreachable — but an unredeemed hold would permanently shrink this
-        // key's budget for the rest of the window, so never leave one dangling.
-        if (hold !== undefined) this.settleCharge(hold, false);
-        throw err;
-      },
-    );
+    const lookup = this.resolveOwnership(flowRunId, requestId, parsed, token, orgId, userId);
     this.inflight.set(flowRunId, lookup);
     try {
       return await lookup;
@@ -524,8 +499,81 @@ export class RunOwnershipService {
   }
 
   /**
+   * RW-POLISH-sse-3: the actual cache-read → miss-gate → fetch resolution,
+   * extracted so `getRunOrg` can register the WHOLE thing into `inflight`
+   * synchronously (see the ordering note there) rather than only the fetch.
+   */
+  private async resolveOwnership(flowRunId: string, requestId: string | undefined, parsed: URL, token: string, orgId: string | undefined, userId: string | undefined): Promise<string | null> {
+    // OWN-1 (RW-POLISH-sse-3: now Redis-backed): check the shared cache before
+    // making a network call.
+    const cached = await this.readCache(flowRunId);
+    if (cached !== undefined) {
+      if (cached.kind === 'unavailable') {
+        // RES-SSE-3: replay the "retry later" signal from cache — no fresh
+        // svc round trip. Never charged to the miss-rate budget below: this
+        // returns before the gate/charge is even reached, mirroring how a
+        // fresh non-authoritative outcome is always free (isChargeableMiss).
+        throw new RunOwnershipUnavailableError(cached.remainingMs);
+      }
+      return cached.org;
+    }
+
+    // SSE-GW-7 gate: block a NEW cache-miss fetch only when the caller's
+    // per-(org,user) budget is ALREADY exhausted. Cache hits (above) and
+    // coalesced in-flight callers (they never reach this method at all — see
+    // getRunOrg) never reach here.
+    //
+    // RW-POLISH-sse-3: the gate and the charge are now ONE atomic Redis INCR
+    // (see chargeMissAndGate) — Redis's single-threaded execution bounds a
+    // parallel burst of distinct-run lookups across every replica, not just
+    // this process. The hold is refunded below for own-org and infra
+    // outcomes, which is what keeps legitimate first views free
+    // (SSE-BUG-006/ARCH-007, runownership-1-2).
+    let hold: MissHold | undefined;
+    if (orgId !== undefined) {
+      const gate = await this.chargeMissAndGate(this.missKey(orgId, userId));
+      if (!gate.ok) {
+        this.logger.warn('Run-ownership miss-rate limit reached; suppressing fetch (SSE-GW-7)', {
+          orgId,
+          userId,
+          windowMs: this.missWindowMs,
+        });
+        // Distinct from the fail-closed null: signal a retry-able 429, not a 403.
+        throw new RunOwnershipRateLimitedError(gate.retryAfterMs);
+      }
+      hold = gate.hold;
+    }
+
+    // The hold is settled here, inside the SAME resolveOwnership() call that
+    // took it — reached exactly once per distinct fetch (coalesced callers
+    // await the shared promise without re-entering this method), not once per
+    // coalesced caller (SSE-PERF-005).
+    let result: OwnerLookup;
+    try {
+      result = await this.fetchOwner(flowRunId, requestId, parsed, token);
+    } catch (err) {
+      // fetchOwner catches its own failures, so this arm should be
+      // unreachable — but an unredeemed hold would permanently shrink this
+      // key's budget for the rest of the window, so never leave one dangling.
+      await this.refundMiss(hold);
+      throw err;
+    }
+    if (orgId !== undefined && !this.isChargeableMiss(result, orgId)) {
+      await this.refundMiss(hold);
+    }
+    // RES-SSE-2: settle the charge (a non-authoritative outcome is always
+    // refunded — see isChargeableMiss) BEFORE surfacing the distinguishable
+    // "unavailable" signal, so the anti-probing budget accounting above is
+    // unaffected by whether the caller ends up seeing a thrown error here.
+    if (!result.authoritative) {
+      throw new RunOwnershipUnavailableError(this.unavailableRetryAfterMs);
+    }
+    return result.org;
+  }
+
+  /**
    * Performs the actual HMAC-signed svc ownership fetch and caches the result.
-   * Extracted so getRunOrg can coalesce concurrent callers onto one call
+   * Extracted so resolveOwnership can be the single shared coalescing unit
    * (SSE-PERF-005). `parsed` is the already-validated, path-less origin and
    * `token` the (already-non-empty) internal token.
    */
@@ -565,7 +613,7 @@ export class RunOwnershipService {
         // completed, so it says nothing about the run (runownership-1-2).
         // RES-SSE-3: cache the unavailability itself so a same-run retry
         // during a sustained outage doesn't re-fetch.
-        this.storeUnavailable(flowRunId, Date.now() + this.infraNegCacheTtlMs);
+        await this.storeUnavailable(flowRunId, this.infraNegCacheTtlMs);
         return { org: null, authoritative: false };
       }
     }
@@ -573,9 +621,8 @@ export class RunOwnershipService {
     try {
       if (resp.status === 404) {
         this.discardBody(resp);
-        // Run does not exist yet — cache with the short negative TTL. Capture `now`
-        // at store time so a slow fetch doesn't shave the window.
-        this.storeCache(flowRunId, null, Date.now() + this.negCacheTtlMs);
+        // Run does not exist yet — cache with the short negative TTL.
+        await this.storeCache(flowRunId, null, this.negCacheTtlMs);
         // AUTHORITATIVE: svc looked and there is no such run. This is the probe
         // signal the miss limiter exists to count.
         return { org: null, authoritative: true };
@@ -595,15 +642,15 @@ export class RunOwnershipService {
         // answers 404 or 200.
         // RES-SSE-3: cache the unavailability so a same-run retry during a
         // sustained outage doesn't re-fetch.
-        this.storeUnavailable(flowRunId, Date.now() + this.infraNegCacheTtlMs);
+        await this.storeUnavailable(flowRunId, this.infraNegCacheTtlMs);
         return { org: null, authoritative: false };
       }
       const body = (await resp.json()) as { organizationId?: unknown };
       const org = typeof body.organizationId === 'string' ? body.organizationId : null;
       // Positive hits cached for the long TTL. A 200 with a bad/missing org
       // (svc schema drift) is treated like the 404 case — short neg TTL — so it
-      // isn't pinned and self-heals once svc is fixed. Capture `now` at store time.
-      this.storeCache(flowRunId, org, Date.now() + (org !== null ? this.cacheTtlMs : this.negCacheTtlMs));
+      // isn't pinned and self-heals once svc is fixed.
+      await this.storeCache(flowRunId, org, org !== null ? this.cacheTtlMs : this.negCacheTtlMs);
       // A contract-violating body is svc drift, not evidence about the caller.
       return { org, authoritative: org !== null };
     } catch (err) {
@@ -613,7 +660,7 @@ export class RunOwnershipService {
       // this is a body-contract problem, not a dropped packet.
       // RES-SSE-3: cache the unavailability so a same-run retry during a
       // sustained outage doesn't re-fetch.
-      this.storeUnavailable(flowRunId, Date.now() + this.infraNegCacheTtlMs);
+      await this.storeUnavailable(flowRunId, this.infraNegCacheTtlMs);
       return { org: null, authoritative: false };
     }
   }
@@ -649,42 +696,6 @@ export class RunOwnershipService {
     } catch {
       // Locked/disturbed stream — nothing left to release.
     }
-  }
-
-  /**
-   * Sweeps expired entries to bound memory growth, then — if the map is still
-   * at/above the hard cap after the sweep — clears it entirely (prefer a cold
-   * cache over unbounded growth). Shared by `storeCache` and (RES-SSE-3)
-   * `storeUnavailable` so both cache-entry kinds get identical eviction.
-   */
-  private evictExpiredForInsert(): void {
-    const now = Date.now();
-    for (const [key, entry] of this.cache) {
-      if (entry.expiresAt <= now) {
-        this.cache.delete(key);
-      }
-    }
-    if (this.cache.size >= this.cacheMaxSize) {
-      this.cache.clear();
-    }
-  }
-
-  /** Inserts a definitive ('org') entry into the cache — see `evictExpiredForInsert`. */
-  private storeCache(flowRunId: string, org: string | null, expiresAt: number): void {
-    this.evictExpiredForInsert();
-    this.cache.set(flowRunId, { kind: 'org', org, expiresAt });
-  }
-
-  /**
-   * RES-SSE-3: inserts an 'unavailable' marker — a cache-miss lookup that
-   * could NOT be completed authoritatively. Replayed by the cache-read branch
-   * in `getRunOrg` as a fresh RunOwnershipUnavailableError, so repeated
-   * connection attempts during an svc outage get the fast 503 without a new
-   * network round trip each time. See `evictExpiredForInsert`.
-   */
-  private storeUnavailable(flowRunId: string, expiresAt: number): void {
-    this.evictExpiredForInsert();
-    this.cache.set(flowRunId, { kind: 'unavailable', expiresAt });
   }
 
   /**

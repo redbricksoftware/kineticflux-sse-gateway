@@ -1,8 +1,129 @@
 import { createHash, createHmac } from 'node:crypto';
+import type { Redis } from 'ioredis';
 import type { KFLogger } from '@kineticflux/logger';
 import { KFLoggerMock } from '@kineticflux/logger/testing';
 import { internalHmacCanonicalStringV2 } from '@kineticflux/shared-dto/network';
 import { RunOwnershipRateLimitedError, RunOwnershipUnavailableError, RunOwnershipService } from './runOwnership.service.js';
+
+/**
+ * RW-POLISH-sse-3: fakes just enough of ioredis's COMMAND_REDIS surface —
+ * get/set(...,'PX',ms)/incr/decr/pttl/pexpire — to exercise the Redis-backed
+ * ownership cache + miss-rate limiter without a live Redis. TTL bookkeeping is
+ * driven by `Date.now()` (matching real Redis expiry semantics closely enough
+ * for these tests), so the SAME `jest.useFakeTimers()` + `advanceTimersByTime`
+ * pattern the pre-Redis in-memory-Map tests used still works unchanged.
+ * Mirrors the in-repo precedent for a stateful fake Redis surface:
+ * orgSlotAccounting.service.spec.ts's `makeCommandRedis` (ZSET semantics).
+ */
+interface MockCommandRedis {
+  get: jest.Mock<Promise<string | null>, [string]>;
+  set: jest.Mock<Promise<'OK'>, [string, string, 'PX', number]>;
+  incr: jest.Mock<Promise<number>, [string]>;
+  decr: jest.Mock<Promise<number>, [string]>;
+  pttl: jest.Mock<Promise<number>, [string]>;
+  pexpire: jest.Mock<Promise<0 | 1>, [string, number]>;
+  /** Test-only: force the NEXT call to the named method to reject once. */
+  _failNext: (method: 'get' | 'set' | 'incr' | 'decr' | 'pttl' | 'pexpire', err?: Error) => void;
+  /** Test-only: raw view of the backing store for assertions. */
+  _dump: () => Record<string, string>;
+}
+
+function makeCommandRedis(): MockCommandRedis {
+  const store = new Map<string, { value: string; expiresAt: number | null }>();
+  const pendingFailures = new Map<string, Error>();
+
+  const consumeFailure = (method: string): Error | undefined => {
+    const err = pendingFailures.get(method);
+    if (err) pendingFailures.delete(method);
+    return err;
+  };
+
+  /** Live (non-expired) entry, or undefined — lazily reaps an expired key on read, like real Redis. */
+  const live = (key: string): { value: string; expiresAt: number | null } | undefined => {
+    const e = store.get(key);
+    if (!e) return undefined;
+    if (e.expiresAt !== null && e.expiresAt <= Date.now()) {
+      store.delete(key);
+      return undefined;
+    }
+    return e;
+  };
+
+  const obj: MockCommandRedis = {
+    get: jest.fn((key: string) => {
+      const err = consumeFailure('get');
+      if (err) return Promise.reject(err);
+      return Promise.resolve(live(key)?.value ?? null);
+    }),
+    set: jest.fn((key: string, value: string, _mode: 'PX', ms: number) => {
+      const err = consumeFailure('set');
+      if (err) return Promise.reject(err);
+      store.set(key, { value, expiresAt: Date.now() + ms });
+      return Promise.resolve('OK' as const);
+    }),
+    incr: jest.fn((key: string) => {
+      const err = consumeFailure('incr');
+      if (err) return Promise.reject(err);
+      // Real Redis: INCR on an absent/expired key creates it fresh, with NO TTL.
+      const cur = live(key);
+      const next = (cur ? Number(cur.value) : 0) + 1;
+      store.set(key, { value: String(next), expiresAt: cur?.expiresAt ?? null });
+      return Promise.resolve(next);
+    }),
+    decr: jest.fn((key: string) => {
+      const err = consumeFailure('decr');
+      if (err) return Promise.reject(err);
+      // Real Redis: DECR on an absent/expired key creates it fresh at -1, with
+      // NO TTL — the exact "resurrection" hazard refundMiss's PTTL>0 guard
+      // exists to avoid triggering in the real service.
+      const cur = live(key);
+      const next = (cur ? Number(cur.value) : 0) - 1;
+      store.set(key, { value: String(next), expiresAt: cur?.expiresAt ?? null });
+      return Promise.resolve(next);
+    }),
+    pttl: jest.fn((key: string) => {
+      const err = consumeFailure('pttl');
+      if (err) return Promise.reject(err);
+      const e = live(key);
+      if (!e) return Promise.resolve(-2); // absent
+      if (e.expiresAt === null) return Promise.resolve(-1); // no TTL
+      return Promise.resolve(Math.max(0, e.expiresAt - Date.now()));
+    }),
+    pexpire: jest.fn((key: string, ms: number) => {
+      const err = consumeFailure('pexpire');
+      if (err) return Promise.reject(err);
+      const e = live(key);
+      if (!e) return Promise.resolve(0 as const);
+      e.expiresAt = Date.now() + ms;
+      return Promise.resolve(1 as const);
+    }),
+    _failNext: (method, err = new Error(`mock redis ${method} failure`)) => {
+      pendingFailures.set(method, err);
+    },
+    _dump: () => {
+      const out: Record<string, string> = {};
+      for (const [k, v] of store) out[k] = v.value;
+      return out;
+    },
+  };
+  return obj;
+}
+
+/**
+ * RW-POLISH-sse-3: `chargeMissAndGate`/`readCache` now await real (mocked)
+ * Redis round trips instead of the old design's synchronous, no-await
+ * JS-object gate — so a burst of concurrent `getRunOrg()` calls no longer
+ * reaches `fetchMock` on the SAME microtask tick they were fired on. This
+ * flushes the microtask queue (NOT the timer queue, so it is safe under
+ * `jest.useFakeTimers()`) far enough that every pending mock-Redis promise in
+ * the awaited chain has settled, while the still-deferred `fetchMock` calls
+ * (armed via `deferFetches`) remain unresolved.
+ */
+async function flushMicrotasks(times = 10): Promise<void> {
+  for (let i = 0; i < times; i++) {
+    await Promise.resolve();
+  }
+}
 
 /** Recorded calls at a given level (KFLoggerMock records instead of jest.fn stubs). */
 function callsAt(logger: KFLoggerMock, level: string) {
@@ -59,6 +180,7 @@ describe('RunOwnershipService', () => {
   let logger: KFLoggerMock;
   let service: RunOwnershipService;
   let fetchMock: FetchMock;
+  let redis: MockCommandRedis;
 
   beforeEach(() => {
     logger = new KFLoggerMock();
@@ -66,7 +188,8 @@ describe('RunOwnershipService', () => {
     process.env.SVC_INTERNAL_TOKEN = TOKEN;
     fetchMock = jest.fn() as FetchMock;
     globalThis.fetch = fetchMock as unknown as typeof fetch;
-    service = new RunOwnershipService(logger as unknown as KFLogger);
+    redis = makeCommandRedis();
+    service = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
   });
 
   afterEach(() => {
@@ -130,7 +253,7 @@ describe('RunOwnershipService', () => {
   // failing closed — both attempts reject here, so two fetch calls total.
   it('RES-SSE-2: throws RunOwnershipUnavailableError on a network/fetch error after the one bounded retry', async () => {
     process.env.SVC_RUN_OWNER_RETRY_DELAY_MS = '1';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockRejectedValue(new Error('ECONNREFUSED'));
 
     await expect(s.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
@@ -150,7 +273,7 @@ describe('RunOwnershipService', () => {
 
   it('RES-SSE-2: a network error that succeeds on the ONE bounded retry resolves normally (no throw)', async () => {
     process.env.SVC_RUN_OWNER_RETRY_DELAY_MS = '1';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockRejectedValueOnce(new Error('ECONNRESET')).mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
 
     await expect(s.getRunOrg(RUN)).resolves.toBe(ORG);
@@ -195,7 +318,7 @@ describe('RunOwnershipService', () => {
   it('aborts the request after the configured timeout, retries once, and throws RunOwnershipUnavailableError when the retry also times out', async () => {
     process.env.SVC_INTERNAL_TIMEOUT_MS = '10';
     process.env.SVC_RUN_OWNER_RETRY_DELAY_MS = '1';
-    const slowService = new RunOwnershipService(logger as unknown as KFLogger);
+    const slowService = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     // Resolve only when the signal fires abort, mimicking fetch honoring
     // AbortController. Not "Once" — RES-SSE-2's retry means BOTH attempts
     // must honor the same behavior for this test to exercise the full path.
@@ -324,7 +447,7 @@ describe('RunOwnershipService', () => {
     it('SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS overrides the default window', async () => {
       jest.useFakeTimers();
       process.env.SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS = '1000';
-      const s = new RunOwnershipService(logger as unknown as KFLogger);
+      const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
 
       fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
       await expect(s.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
@@ -337,7 +460,7 @@ describe('RunOwnershipService', () => {
 
     it('a cache-served "unavailable" replay does NOT consume the per-(org,user) miss-rate budget', async () => {
       process.env.SVC_RUN_OWNER_MAX_MISSES = '1';
-      const s = new RunOwnershipService(logger as unknown as KFLogger);
+      const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
       const orgId = ORG;
       const userId = 'user-infra';
 
@@ -359,7 +482,7 @@ describe('RunOwnershipService', () => {
     it('RunOwnershipUnavailableError.retryAfterMs from a cache hit reflects the REMAINING TTL, not the fresh-failure default', async () => {
       jest.useFakeTimers();
       process.env.SVC_RUN_OWNER_INFRA_NEG_CACHE_TTL_MS = '15000';
-      const s = new RunOwnershipService(logger as unknown as KFLogger);
+      const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
 
       fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) });
       await expect(s.getRunOrg(RUN)).rejects.toBeInstanceOf(RunOwnershipUnavailableError);
@@ -378,7 +501,7 @@ describe('RunOwnershipService', () => {
 
   it('OWN-2: returns null + logs error + does NOT fetch when SVC_INTERNAL_URL has a path component', async () => {
     process.env.SVC_INTERNAL_URL = 'https://svc.internal:3000/api';
-    const pathService = new RunOwnershipService(logger as unknown as KFLogger);
+    const pathService = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
 
     await expect(pathService.getRunOrg(RUN)).resolves.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
@@ -387,7 +510,7 @@ describe('RunOwnershipService', () => {
 
   it('OWN-2: fails closed (null, no fetch, no throw) when SVC_INTERNAL_URL is not a parseable URL', async () => {
     process.env.SVC_INTERNAL_URL = 'not a url';
-    const badService = new RunOwnershipService(logger as unknown as KFLogger);
+    const badService = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
 
     // Must resolve to null (fail-closed) — not reject — so the controller returns 403, not 500.
     await expect(badService.getRunOrg(RUN)).resolves.toBeNull();
@@ -434,7 +557,7 @@ describe('RunOwnershipService', () => {
   it('SSE-GW-7: throws RunOwnershipRateLimitedError after maxMisses NEGATIVE lookups, suppressing further fetches', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '5';
     process.env.SVC_RUN_OWNER_MISS_WINDOW_MS = '60000';
-    const limitedService = new RunOwnershipService(logger as unknown as KFLogger);
+    const limitedService = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
 
     // Each distinct UUID misses the cache and 404s → a chargeable miss.
     fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) });
@@ -460,7 +583,7 @@ describe('RunOwnershipService', () => {
 
   it('SSE-BUG-006/ARCH-007: legitimate positive (own-org) lookups NEVER consume the budget — >maxMisses distinct runs all resolve', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '3'; // tiny budget on purpose
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     // Every distinct run resolves POSITIVELY to the caller's own org.
     fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
 
@@ -477,7 +600,7 @@ describe('RunOwnershipService', () => {
 
   it('SSE-SEC-006: per-(org,user) keying — one member exhausting their budget does NOT block a colleague in the same org', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) }); // all negatives (chargeable)
 
     // The prober burns their 2-miss budget, then is rate-limited on the 3rd.
@@ -496,7 +619,7 @@ describe('RunOwnershipService', () => {
 
   it('SSE-SEC-006: probing runs owned by OTHER orgs is a chargeable miss (counts against the budget)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     // Runs exist but belong to a DIFFERENT org than the caller (cross-org probe).
     fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: OTHER_ORG }) });
 
@@ -514,7 +637,7 @@ describe('RunOwnershipService', () => {
     jest.useFakeTimers();
     process.env.SVC_RUN_OWNER_MAX_MISSES = '1';
     process.env.SVC_RUN_OWNER_MISS_WINDOW_MS = '60000';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) });
 
     const userId = 'u';
@@ -544,7 +667,7 @@ describe('RunOwnershipService', () => {
 
   it('SSE-GW-7: positive cache hits bypass the limiter entirely (no fetch, no charge)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '1'; // only 1 miss allowed
-    const strictService = new RunOwnershipService(logger as unknown as KFLogger);
+    const strictService = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
 
     // First call: cache miss → fetch (positive → not charged).
@@ -574,7 +697,7 @@ describe('RunOwnershipService', () => {
     const p1 = service.getRunOrg(RUN, undefined, ORG);
     const p2 = service.getRunOrg(RUN, undefined, ORG);
     const p3 = service.getRunOrg(RUN, undefined, ORG);
-    await Promise.resolve();
+    await flushMicrotasks();
 
     resolveFetch({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
     const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
@@ -585,7 +708,7 @@ describe('RunOwnershipService', () => {
 
   it('SSE-PERF-005: concurrent same-run viewers charge the miss-rate limiter once, not once per caller', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '1'; // only ONE miss allowed per window
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     let resolveFetch!: (r: MockResponse) => void;
     fetchMock.mockImplementationOnce(
       () =>
@@ -599,7 +722,7 @@ describe('RunOwnershipService', () => {
     // with a 1-slot budget, get rate-limited; with coalescing the single fetch is
     // charged once and all three receive the same null result (no throw).
     const ps = [s.getRunOrg(RUN, undefined, ORG, 'u'), s.getRunOrg(RUN, undefined, ORG, 'u'), s.getRunOrg(RUN, undefined, ORG, 'u')];
-    await Promise.resolve();
+    await flushMicrotasks();
     resolveFetch({ ok: false, status: 404, json: () => Promise.resolve({}) });
     const results = await Promise.all(ps);
 
@@ -623,145 +746,105 @@ describe('RunOwnershipService', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  // ── SSE-TEST-003: storeCache eviction (expired sweep + hard-cap clear) ────────
-  it('SSE-TEST-003: sweeps expired entries on insert so the cache does not grow unbounded', async () => {
-    jest.useFakeTimers();
-    // RUN → negative entry (short 5s TTL).
+  // ── RW-POLISH-sse-3: Redis migration — cache/limiter storage, fail-open, multi-replica parity ──
+  //
+  // The old SSE-TEST-003 (`storeCache` sweep-then-hard-cap-clear) and SSE-SEC-004
+  // (`missCounters` sweep-then-evict-oldest) tests exercised JS-Map memory-bounding
+  // logic (`cacheEntryCount`/`missCounterEntryCount`, `SVC_RUN_OWNER_CACHE_MAX_SIZE`,
+  // `SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE`) that no longer exists: both stores are now
+  // Redis-backed, and Redis governs key lifetime/memory natively via TTL — there is no
+  // JS-side Map left to sweep or cap. The tests below cover what replaced them: Redis
+  // TTL self-cleanup (no JS bookkeeping needed), fail-open on a Redis error for every
+  // path (cache read, cache write, miss-rate gate/charge, refund), and the actual
+  // point of this migration — two service instances sharing one Redis client see one
+  // consistent cache/budget, proving the multi-replica fix.
+
+  it('RW-POLISH-sse-3: the ownership cache entry expires from Redis on its own — no JS-side sweep needed', async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: () => Promise.resolve({}) });
-    await service.getRunOrg(RUN, undefined, ORG);
-    expect(service.cacheEntryCount).toBe(1);
+    // No orgId — this is purely about the cache key, not the (separate) miss-rate key.
+    await service.getRunOrg(RUN);
+    expect(redis._dump()).toEqual({ [`sse:ownerCache:${RUN}`]: expect.any(String) as string });
 
-    // Advance past the negative TTL so RUN's entry is now expired.
-    jest.advanceTimersByTime(6000);
-
-    // Inserting a second run must SWEEP the expired RUN entry (delete it), not just
-    // bypass it on read — so the map size stays bounded.
-    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
-    await service.getRunOrg(RUN2, undefined, ORG);
-    expect(service.cacheEntryCount).toBe(1); // only RUN2 remains; RUN was swept
-  });
-
-  it('SSE-TEST-003: clears the cache when it is still at the hard cap after the sweep', async () => {
-    process.env.SVC_RUN_OWNER_CACHE_MAX_SIZE = '3';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
-    fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
-
-    // Fill to the cap with 3 distinct, unexpired runs.
-    for (let i = 0; i < 3; i++) {
-      const uuid = `${i.toString().padStart(8, '0')}-0000-0000-0000-000000000000`;
-      await s.getRunOrg(uuid, undefined, ORG);
-    }
-    expect(s.cacheEntryCount).toBe(3);
-
-    // A 4th insert: sweep finds nothing expired, so the cache is still at cap → it
-    // is cleared entirely (cold cache preferred over unbounded growth), then the
-    // 4th entry is stored.
-    await s.getRunOrg('aaaaaaaa-0000-0000-0000-000000000000', undefined, ORG);
-    expect(s.cacheEntryCount).toBe(1);
-
-    delete process.env.SVC_RUN_OWNER_CACHE_MAX_SIZE;
-  });
-
-  // ── SSE-SEC-004: missCounters cross-key eviction (sweep + hard-cap) ───────
-  // Unlike `cache` (storeCache: sweep expired + hard-cap clear), `missCounters`
-  // previously only ever .get/.set — a key was reset in place on same-key window
-  // rollover but distinct (orgId,userId) keys were never removed, so the map grew
-  // one entry per distinct prober forever. chargeMiss now mirrors storeCache.
-  it('SSE-SEC-004: sweeps expired miss-counter entries on insert so missCounters does not grow unbounded', async () => {
     jest.useFakeTimers();
-    process.env.SVC_RUN_OWNER_MISS_WINDOW_MS = '60000';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
-    fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) }); // chargeable miss
-
-    // First distinct (org,user) charges a miss-counter entry.
-    await expect(s.getRunOrg(runUuid(0), undefined, ORG, 'user-a')).resolves.toBeNull();
-    expect(s.missCounterEntryCount).toBe(1);
-
-    // Advance past the miss window so user-a's counter entry is now expired.
-    jest.advanceTimersByTime(61_000);
-
-    // A second distinct (org,user) charges a NEW counter — inserting it must
-    // sweep the expired user-a entry (delete it), not just leave it dangling, so
-    // the map size stays bounded.
-    await expect(s.getRunOrg(runUuid(1), undefined, ORG, 'user-b')).resolves.toBeNull();
-    expect(s.missCounterEntryCount).toBe(1); // only user-b remains; user-a was swept
-
-    delete process.env.SVC_RUN_OWNER_MISS_WINDOW_MS;
+    jest.advanceTimersByTime(6000); // past the 5s negative TTL
+    // Redis's own TTL reaps the key on the next read (the fake models this via
+    // `live()`'s lazy-expiry check) — no explicit sweep/cap logic involved.
+    expect(await redis.get(`sse:ownerCache:${RUN}`)).toBeNull();
   });
 
-  // FIX-ROUND-1 (review): clear()-at-cap was a rate-limiter bypass — missCounters
-  // is a SECURITY control (anti-probing throttle), not a perf cache like `cache`,
-  // so a mass reset at cap let any single actor's flood-to-cap wipe every OTHER
-  // (org,user)'s in-progress budget, including identities already at their cap.
-  // Fixed to evict exactly the single oldest entry per over-cap insert.
-  it('SSE-SEC-004: evicts only the single oldest entry when still at the hard cap after the sweep — surviving entries keep their spent budget (not a mass clear)', async () => {
-    process.env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE = '3';
-    process.env.SVC_RUN_OWNER_MAX_MISSES = '1'; // tiny budget so a surviving entry's spent state is directly observable
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
-    fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) }); // chargeable miss
+  it('RW-POLISH-sse-3: a Redis cache-READ failure fails open to a cache miss (fetches from svc, does not throw)', async () => {
+    redis._failNext('get');
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    await expect(service.getRunOrg(RUN)).resolves.toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(callsAt(logger, 'warn')).toContainEqual(expect.objectContaining({ message: expect.stringContaining('ownership-cache read failed') as string }));
+  });
 
-    // Fill to the cap with 3 distinct (org,user) entries, insertion order
-    // user-0 (oldest) → user-1 → user-2 (newest). Each spends its 1-miss budget.
-    await expect(s.getRunOrg(runUuid(0), undefined, ORG, 'user-0')).resolves.toBeNull();
-    await expect(s.getRunOrg(runUuid(1), undefined, ORG, 'user-1')).resolves.toBeNull();
-    await expect(s.getRunOrg(runUuid(2), undefined, ORG, 'user-2')).resolves.toBeNull();
-    expect(s.missCounterEntryCount).toBe(3);
+  it('RW-POLISH-sse-3: a Redis cache-WRITE failure fails open (the lookup still resolves; nothing is cached)', async () => {
+    redis._failNext('set');
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    await expect(service.getRunOrg(RUN)).resolves.toBe(ORG);
+    expect(callsAt(logger, 'warn')).toContainEqual(expect.objectContaining({ message: expect.stringContaining('ownership-cache write failed') as string }));
 
-    // A 4th distinct identity at cap: sweep finds nothing expired, so exactly the
-    // OLDEST entry (user-0) is evicted to make room — the map stays AT cap, never
-    // collapses to 1 (which would indicate a mass clear()).
-    await expect(s.getRunOrg(runUuid(3), undefined, ORG, 'user-3')).resolves.toBeNull();
-    expect(s.missCounterEntryCount).toBe(3);
+    // The failed write means nothing was cached — a second call re-fetches.
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    await expect(service.getRunOrg(RUN)).resolves.toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 
-    // user-1 and user-2 SURVIVED that insert: their spent 1-miss budget must
-    // still be intact, so their VERY NEXT lookup is rate-limited. These are pure
-    // gate checks (rate-limited calls never reach chargeMiss), so asserting them
-    // here does not itself disturb the map. A vulnerable clear()-at-cap
-    // implementation would have reset both and these calls would incorrectly
-    // resolve instead of throwing.
-    await expect(s.getRunOrg(runUuid(5), undefined, ORG, 'user-1')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
-    await expect(s.getRunOrg(runUuid(6), undefined, ORG, 'user-2')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+  it('RW-POLISH-sse-3: a Redis miss-gate (INCR) failure fails open — the fetch proceeds unenforced, not rate-limited', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '0'; // would deny EVERY chargeable miss if the gate were enforced
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
+    redis._failNext('incr');
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: () => Promise.resolve({}) });
 
-    // user-0 was evicted: a fresh identity again, not rate-limited.
-    await expect(s.getRunOrg(runUuid(4), undefined, ORG, 'user-0')).resolves.toBeNull();
+    await expect(s.getRunOrg(RUN, undefined, ORG, 'u')).resolves.toBeNull();
+    expect(callsAt(logger, 'warn')).toContainEqual(expect.objectContaining({ message: expect.stringContaining('miss-rate gate/charge failed') as string }));
 
-    delete process.env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE;
     delete process.env.SVC_RUN_OWNER_MAX_MISSES;
   });
 
-  // Adversarial regression: a flood of NEW distinct identities must never wipe
-  // more than one other entry per insert. Contrast with the pre-fix clear(),
-  // which would have zeroed the victim on the attacker's VERY FIRST flood miss
-  // regardless of the victim's position in the map.
-  it('SSE-SEC-004 adversarial: a single attacker miss evicts at most one other entry — never a mass reset of every (org,user) budget', async () => {
-    process.env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE = '2';
-    process.env.SVC_RUN_OWNER_MAX_MISSES = '1';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+  it("RW-POLISH-sse-3: a Redis refund (DECR) failure fails open — logs a warning, never rejects the caller's own-org lookup", async () => {
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) }); // own-org → refundable
+    redis._failNext('decr');
+
+    await expect(s.getRunOrg(RUN, undefined, ORG, 'u')).resolves.toBe(ORG);
+    expect(callsAt(logger, 'warn')).toContainEqual(expect.objectContaining({ message: expect.stringContaining('miss-counter refund failed') as string }));
+  });
+
+  it('RW-POLISH-sse-3: two RunOwnershipService instances sharing one Redis client see the SAME cache — the multi-replica fix', async () => {
+    // Models two gateway replicas: separate service instances (separate
+    // in-flight/coalescing maps — deliberately per-process), same Redis
+    // (the actual fix). Pre-migration, replica B's in-memory Map would have
+    // been cold and re-fetched from svc.
+    const replicaA = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
+    const replicaB = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
+
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+    await expect(replicaA.getRunOrg(RUN)).resolves.toBe(ORG);
+
+    // Replica B never calls svc — it reads replica A's cache entry straight
+    // out of the SHARED Redis.
+    await expect(replicaB.getRunOrg(RUN)).resolves.toBe(ORG);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('RW-POLISH-sse-3: two RunOwnershipService instances sharing one Redis client share ONE miss-rate budget — not N×budget', async () => {
+    process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
+    const replicaA = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
+    const replicaB = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockResolvedValue({ ok: false, status: 404, json: () => Promise.resolve({}) });
 
-    // Fill the (tiny, for a tight test) cap: decoy first (will be oldest), then
-    // the victim — both spend their 1-miss budget.
-    await expect(s.getRunOrg(runUuid(0), undefined, ORG, 'decoy')).resolves.toBeNull();
-    await expect(s.getRunOrg(runUuid(1), undefined, ORG, 'victim')).resolves.toBeNull();
-    expect(s.missCounterEntryCount).toBe(2);
+    // Replica A spends 1 of the shared 2-miss budget...
+    await expect(replicaA.getRunOrg(runUuid(0), undefined, ORG, 'u')).resolves.toBeNull();
+    // ...replica B spends the second...
+    await expect(replicaB.getRunOrg(runUuid(1), undefined, ORG, 'u')).resolves.toBeNull();
+    // ...and a THIRD distinct miss on EITHER replica is rate-limited, because
+    // the budget is shared, not N×2 across the two "replicas".
+    await expect(replicaA.getRunOrg(runUuid(2), undefined, ORG, 'u')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
+    await expect(replicaB.getRunOrg(runUuid(3), undefined, ORG, 'u')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
 
-    // Attacker floods ONE new distinct identity, forcing an over-cap insert.
-    // This must evict EXACTLY the single oldest entry (decoy) — never a mass
-    // clear() that would also wipe the victim.
-    await expect(s.getRunOrg(runUuid(2), undefined, ORG, 'attacker-0')).resolves.toBeNull();
-    expect(s.missCounterEntryCount).toBe(2); // still at cap — not cleared to 1
-
-    // The victim's spent budget MUST still be intact after the attacker's
-    // single flood miss.
-    await expect(s.getRunOrg(runUuid(3), undefined, ORG, 'victim')).rejects.toBeInstanceOf(RunOwnershipRateLimitedError);
-
-    // Sustained flooding eventually evicts the victim once it becomes the
-    // oldest entry — the accepted, bounded cost of a single-eviction policy
-    // (one identity's budget per over-cap insert, not everyone's at once).
-    await expect(s.getRunOrg(runUuid(4), undefined, ORG, 'attacker-1')).resolves.toBeNull();
-    await expect(s.getRunOrg(runUuid(5), undefined, ORG, 'victim')).resolves.toBeNull(); // fresh again, not rate-limited
-
-    delete process.env.SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE;
     delete process.env.SVC_RUN_OWNER_MAX_MISSES;
   });
 
@@ -777,15 +860,22 @@ describe('RunOwnershipService', () => {
 
   it('runownership-1-1: a CONCURRENT burst of DISTINCT-run lookups is bounded by the miss budget', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '3';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     const release = deferFetches(fetchMock);
 
     // 10 distinct run UUIDs fired in ONE tick: nothing is coalesced (distinct
     // runs) and nothing has settled, so pre-fix all 10 reached svc.
     const outcomes = Array.from({ length: 10 }, (_, i) => settleOutcome(s.getRunOrg(runUuid(i), undefined, ORG, 'burst-prober')));
 
-    // Asserted SYNCHRONOUSLY — before any lookup can settle and charge — because
-    // that in-flight instant is exactly where the old gate leaked.
+    // RW-POLISH-sse-3: the gate/charge now awaits a (mocked) Redis INCR instead
+    // of the old design's synchronous, no-await JS object mutation, so this can
+    // no longer be asserted on the SAME tick the calls were fired — flush the
+    // microtask queue (not the timer queue) far enough for every pending
+    // lookup's gate/charge to settle, while the still-deferred fetches
+    // (armed via deferFetches) remain unresolved. Atomicity is now provided by
+    // Redis's own single-threaded command execution instead of JS's — see the
+    // class-header doc on RunOwnershipService.
+    await flushMicrotasks();
     expect(fetchMock).toHaveBeenCalledTimes(3);
 
     release.forEach((r) => {
@@ -801,7 +891,7 @@ describe('RunOwnershipService', () => {
 
   it('runownership-1-1 / SSE-BUG-006: own-org bursts stay free — the provisional hold is REFUNDED, so repeated bursts never accumulate charge', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '3';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockResolvedValue(ok200(ORG));
 
     // Four back-to-back bursts of 3 concurrent distinct own-org runs = 12
@@ -817,7 +907,7 @@ describe('RunOwnershipService', () => {
 
   it('runownership-1-1 / SSE-PERF-005: coalesced same-run callers charge the budget exactly ONCE — not once per caller, not zero', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '3';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     let release!: (r: MockResponse) => void;
     fetchMock.mockImplementationOnce(
       () =>
@@ -827,7 +917,7 @@ describe('RunOwnershipService', () => {
     );
 
     const ps = [0, 1, 2].map(() => s.getRunOrg(RUN, undefined, ORG, 'u'));
-    await Promise.resolve();
+    await flushMicrotasks();
     expect(fetchMock).toHaveBeenCalledTimes(1);
     release(notFound());
     await expect(Promise.all(ps)).resolves.toEqual([null, null, null]);
@@ -849,15 +939,20 @@ describe('RunOwnershipService', () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '1';
     process.env.SVC_RUN_OWNER_MISS_WINDOW_MS = '60000';
     process.env.SVC_INTERNAL_TIMEOUT_MS = '120000'; // longer than the window: the lookup is genuinely still in flight
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     const release = deferFetches(fetchMock);
 
-    // Window 1: an own-org lookup takes a hold and is left in flight.
+    // Window 1: an own-org lookup takes a hold and is left in flight. Flush
+    // microtasks so its (mocked, async) Redis INCR actually lands against
+    // window 1's bucket BEFORE the clock advances — otherwise this lookup
+    // would compute window 2's bucket instead, defeating the scenario.
     const slow = s.getRunOrg(runUuid(0), undefined, ORG, 'u');
+    await flushMicrotasks();
     // Roll into window 2 while that hold is still outstanding.
     jest.advanceTimersByTime(61_000);
     // Window 2 spends its single slot on a real (404) miss.
     const fresh = s.getRunOrg(runUuid(1), undefined, ORG, 'u');
+    await flushMicrotasks();
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
     release[0](ok200(ORG)); // refundable, but belongs to the PREVIOUS window
@@ -875,11 +970,20 @@ describe('RunOwnershipService', () => {
     delete process.env.SVC_INTERNAL_TIMEOUT_MS;
   });
 
-  it('runownership-1-1: a 429 caused only by in-flight holds carries a SHORT Retry-After (one fetch timeout), not a whole window', async () => {
+  // RW-POLISH-sse-3: the old in-memory design distinguished "denied by a
+  // settled miss" (full window Retry-After) from "denied by an in-flight,
+  // not-yet-settled hold" (a SHORT Retry-After — just long enough for that one
+  // fetch to time out). The Redis-backed fixed-window counter does not track
+  // that distinction (see RunOwnershipService's class-header doc for why this
+  // is a deliberate, accepted simplification, not a correctness gap) — every
+  // denial within a window now carries the SAME "until this bucket closes"
+  // Retry-After, whether the denial came from a spent budget or a hold still
+  // in flight. This test documents and pins that new, simpler behavior.
+  it('RW-POLISH-sse-3: a 429 caused by an in-flight hold now carries the WINDOW-remainder Retry-After (documented simplification)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '1';
     process.env.SVC_RUN_OWNER_MISS_WINDOW_MS = '60000';
     process.env.SVC_INTERNAL_TIMEOUT_MS = '5000';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     const release = deferFetches(fetchMock);
 
     const held = settleOutcome(s.getRunOrg(runUuid(0), undefined, ORG, 'u')); // takes the only slot, stays in flight
@@ -887,15 +991,15 @@ describe('RunOwnershipService', () => {
       () => null,
       (e: unknown) => e,
     );
-    // Synchronous: pre-fix the second lookup reached svc instead of being gated.
+    await flushMicrotasks();
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     const err = await blocked;
     expect(err).toBeInstanceOf(RunOwnershipRateLimitedError);
-    // The block is a HOLD, not a spent budget — it clears when the in-flight
-    // lookup settles (bounded by the fetch timeout), so a 60s Retry-After would
-    // be a lie that costs a legitimate viewer a minute.
-    expect((err as RunOwnershipRateLimitedError).retryAfterSeconds).toBe(5);
+    // Bounded by (and, since the charge happened moments ago, close to) the
+    // full 60s window — NOT the old short one-fetch-timeout heuristic.
+    expect((err as RunOwnershipRateLimitedError).retryAfterSeconds).toBeGreaterThan(0);
+    expect((err as RunOwnershipRateLimitedError).retryAfterSeconds).toBeLessThanOrEqual(60);
 
     release.forEach((r) => {
       r(ok200(ORG));
@@ -917,7 +1021,7 @@ describe('RunOwnershipService', () => {
 
   it('runownership-1-2: an svc 5xx does NOT consume the miss budget (RES-SSE-2: now throws instead of resolving null)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockResolvedValue({ ok: false, status: 503, json: () => Promise.resolve({}) });
 
     for (let i = 0; i < 5; i++) {
@@ -931,7 +1035,7 @@ describe('RunOwnershipService', () => {
   it('runownership-1-2: a network/fetch error does NOT consume the miss budget (RES-SSE-2: now throws; each miss retries once)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
     process.env.SVC_RUN_OWNER_RETRY_DELAY_MS = '1';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockRejectedValue(new Error('ECONNREFUSED'));
 
     for (let i = 0; i < 5; i++) {
@@ -945,7 +1049,7 @@ describe('RunOwnershipService', () => {
 
   it('runownership-1-2: a 401 (internal-token mismatch / clock skew) does NOT consume the miss budget (RES-SSE-2: now throws instead of resolving null)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockResolvedValue({ ok: false, status: 401, json: () => Promise.resolve({}) });
 
     for (let i = 0; i < 5; i++) {
@@ -958,7 +1062,7 @@ describe('RunOwnershipService', () => {
 
   it('runownership-1-2: a 200 with a malformed body (svc schema drift) does NOT consume the miss budget (RES-SSE-2: now throws instead of resolving null)', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: 123 }) });
 
     for (let i = 0; i < 5; i++) {
@@ -971,7 +1075,7 @@ describe('RunOwnershipService', () => {
 
   it('runownership-1-2 negative control: infra failures are free, but AUTHORITATIVE misses in the same window still add up', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
 
     // Three free infra failures (RES-SSE-2: now throws instead of resolving null)...
     fetchMock.mockResolvedValue({ ok: false, status: 502, json: () => Promise.resolve({}) });
@@ -990,7 +1094,7 @@ describe('RunOwnershipService', () => {
 
   it('runownership-1-2 negative control: a cross-org 200 is AUTHORITATIVE and still charges', async () => {
     process.env.SVC_RUN_OWNER_MAX_MISSES = '2';
-    const s = new RunOwnershipService(logger as unknown as KFLogger);
+    const s = new RunOwnershipService(logger as unknown as KFLogger, redis as unknown as Redis);
     fetchMock.mockResolvedValue(ok200(OTHER_ORG));
 
     await expect(s.getRunOrg(runUuid(0), undefined, ORG, 'prober')).resolves.toBe(OTHER_ORG);
