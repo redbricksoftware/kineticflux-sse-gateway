@@ -45,6 +45,8 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env, logger?: B
   // Class-expansion of SSE-SEC-005: the only other numeric tuning env using a
   // silent-fallback Number(...) pattern with no boot validation (redisClients.provider.ts).
   validateNumericEnv('SSE_REDIS_COMMAND_TIMEOUT_MS', env.SSE_REDIS_COMMAND_TIMEOUT_MS, 5000);
+  // RES-SSE-3: timeout for /ready's svc-reachability probe (health.controller.ts).
+  validateNumericEnv('SVC_HEALTH_TIMEOUT_MS', env.SVC_HEALTH_TIMEOUT_MS, 1500);
 
   // Cross-check the absolute SSE session cap against the access-token TTL (SSE-SEC-001
   // Part A / ssefanoutser-1-4 + ssefanoutser-1-2). When ACCESS_TOKEN_TTL_MS is supplied,

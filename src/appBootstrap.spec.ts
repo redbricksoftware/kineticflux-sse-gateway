@@ -121,6 +121,20 @@ describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
     ).toThrow(/SSE_REDIS_COMMAND_TIMEOUT_MS/);
   });
 
+  // RES-SSE-3: SVC_HEALTH_TIMEOUT_MS bounds /ready's svc-reachability probe
+  // (health.controller.ts) — same treatment as every sibling tuning env.
+  it('throws on a bad SVC_HEALTH_TIMEOUT_MS even when the required vars are present (RES-SSE-3)', () => {
+    expect(() =>
+      validateBootEnv({
+        NODE_ENV: 'production',
+        SVC_INTERNAL_URL: 'https://svc.internal:3000',
+        SVC_INTERNAL_TOKEN: 'tok',
+        JWT_ACCESS_SECRET: 'a'.repeat(48),
+        SVC_HEALTH_TIMEOUT_MS: 'not-a-number',
+      }),
+    ).toThrow(/SVC_HEALTH_TIMEOUT_MS/);
+  });
+
   // SSE-SEC-001 Part A: the absolute SSE session cap is a boot-validated numeric
   // tuning env like its siblings — a typo fails boot instead of silently falling
   // back to the default. (Its ≤-access-token-TTL invariant is a docs/ops concern.)

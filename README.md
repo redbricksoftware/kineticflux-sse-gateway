@@ -40,6 +40,7 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `SSE_MAX_SESSION_MS` | no | `900000` | Absolute per-connection SSE session ceiling (ms); forces a reconnect + fresh auth even on a continuously-active stream. **Set ≤ the access-token TTL** (`JWT_ACCESS_EXPIRES_IN`, svc default 15 min) — a larger value would let a revoked token outlive one token lifetime on a live stream, defeating the re-auth bound (SSE-SEC-001 Part A) |
 | `SSE_SUBSCRIBE_TIMEOUT_MS` | no | `10000` | Deadline on the first-writer Redis `SUBSCRIBE` (ms). The subscriber client runs with `maxRetriesPerRequest: null` and no `commandTimeout` so a long-lived subscription survives reconnects, which also means a `SUBSCRIBE` into a wedged connection can pend forever. At this deadline the subscribe is abandoned and every writer on the channel is failed fast, so each `EventSource` reconnects and re-elects a fresh first-writer. **Keep it well under `SSE_IDLE_TIMEOUT_MS`** — otherwise viewers sit on a heartbeating but event-dead stream until the idle reaper notices (SSE-BUG-002 part 2) |
 | `SVC_INTERNAL_TIMEOUT_MS` | no | `5000` | Run-ownership fetch timeout (ms) |
+| `SVC_HEALTH_TIMEOUT_MS` | no | `1500` | Timeout (ms) for `/ready`'s svc-reachability probe (`GET SVC_INTERNAL_URL/health` — svc's public liveness endpoint, RES-SSE-3) |
 | `SVC_RUN_OWNER_CACHE_TTL_MS` | no | `300000` | Positive run→org ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_NEG_CACHE_TTL_MS` | no | `5000` | Negative (not-found/error) ownership cache TTL (ms) |
 | `SVC_RUN_OWNER_CACHE_MAX_SIZE` | no | `10000` | Hard cap on the run→org ownership cache (sweep-expired-then-clear eviction, `storeCache`) |
@@ -88,14 +89,19 @@ run-ownership lookup), a cross-repo change. If the access-token TTL is ever rais
 
 ### Readiness vs liveness
 - `GET /health` — liveness probe. Always returns `200` if the process is up, regardless
-  of Redis availability.
-- `GET /ready` — readiness probe. PINGs Redis and returns `503` if unavailable. Point
-  infra readiness probes at `/ready` so traffic is not routed before Redis is connected.
+  of Redis/svc availability.
+- `GET /ready` — readiness probe. PINGs Redis, then (RES-SSE-3) performs a bounded GET
+  against `SVC_INTERNAL_URL/health` (svc's public liveness endpoint) and returns `503`
+  if either is unavailable — a pod that will 403/503 every new stream because svc is
+  down is taken out of rotation instead of looking healthy. Point infra readiness
+  probes at `/ready` so traffic is not routed before both dependencies are reachable.
+  The svc check is skipped when `SVC_INTERNAL_URL` is unset (dev-only).
 
 **Both endpoints are unauthenticated by design** (standard k8s probe targets). `/ready`
-reflects Redis reachability (`200` vs `503`), so they MUST be blocked from external
-traffic at the infrastructure layer (LB/ingress source-IP allowlist or k8s
-NetworkPolicy) to prevent internet-visible Redis-state inference (SSE-GW-6).
+reflects Redis and svc reachability (`200` vs `503`) with a GENERIC failure message —
+never the configured host/URL — so they MUST still be blocked from external traffic at
+the infrastructure layer (LB/ingress source-IP allowlist or k8s NetworkPolicy) to
+prevent internet-visible Redis/svc-state inference (SSE-GW-6).
 
 ### Git hooks (CFG-8)
 Run `npm run hooks:install` once after cloning. This installs the `.githooks/`
