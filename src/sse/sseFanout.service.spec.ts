@@ -1312,3 +1312,133 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     });
   });
 });
+
+// ── RES-SSE-3b: gateway-degraded / gateway-recovered broadcast ────────────
+// The subscriber Redis client's own connection-state events (reconnecting/ready)
+// are surfaced to EVERY currently-connected client as an out-of-band SSE event —
+// bypassing the per-channel/runId `write` filter entirely (writeRaw), since these
+// are gateway-level signals, not run events. Wire format documented in the
+// broadcastGatewayEvent header comment in sseFanout.service.ts.
+describe('SseFanoutService gateway-degraded / gateway-recovered broadcast (RES-SSE-3b)', () => {
+  it('broadcasts gateway-degraded to ALL connected clients across DIFFERENT runs/channels when the subscriber enters reconnecting', async () => {
+    const { service, subscriber } = await buildService();
+    const resA = makeRes();
+    const resB = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(resA));
+    await service.subscribe('run-b', 'org-b', asResponse(resB)); // wholly different channel
+    await flush();
+
+    subscriber.emit('reconnecting');
+    await flush();
+
+    expect(resA._written.some((f) => f.startsWith('event: gateway-degraded'))).toBe(true);
+    expect(resB._written.some((f) => f.startsWith('event: gateway-degraded'))).toBe(true);
+  });
+
+  it('does NOT re-broadcast gateway-degraded on repeated reconnecting events within the same outage episode (sampled once)', async () => {
+    const { service, subscriber } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await flush();
+
+    subscriber.emit('reconnecting');
+    subscriber.emit('reconnecting'); // ioredis backoff retries fire this repeatedly
+    subscriber.emit('reconnecting');
+    await flush();
+
+    expect(res._written.filter((f) => f.startsWith('event: gateway-degraded'))).toHaveLength(1);
+  });
+
+  it('broadcasts gateway-recovered when the subscriber re-enters ready AFTER a degraded episode', async () => {
+    const { service, subscriber } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await flush();
+
+    subscriber.emit('reconnecting');
+    subscriber.emit('ready');
+    await flush();
+
+    expect(res._written.some((f) => f.startsWith('event: gateway-recovered'))).toBe(true);
+  });
+
+  it('does NOT broadcast gateway-recovered on the initial connect (ready with no prior degraded episode)', async () => {
+    const { service, subscriber } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await flush();
+
+    subscriber.emit('ready'); // e.g. a benign re-ready with no preceding reconnecting
+    await flush();
+
+    expect(res._written.some((f) => f.startsWith('event: gateway-recovered'))).toBe(false);
+  });
+
+  it('a second outage episode broadcasts degraded/recovered again (the flag resets on recovery)', async () => {
+    const { service, subscriber } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await flush();
+
+    subscriber.emit('reconnecting');
+    subscriber.emit('ready');
+    await flush();
+    subscriber.emit('reconnecting');
+    subscriber.emit('ready');
+    await flush();
+
+    expect(res._written.filter((f) => f.startsWith('event: gateway-degraded'))).toHaveLength(2);
+    expect(res._written.filter((f) => f.startsWith('event: gateway-recovered'))).toHaveLength(2);
+  });
+
+  it('the broadcast frame is well-formed SSE: event: <type>\\ndata: <json>\\n\\n', async () => {
+    const { service, subscriber } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await flush();
+
+    subscriber.emit('reconnecting');
+    await flush();
+
+    const frame = res._written.find((f) => f.startsWith('event: gateway-degraded'));
+    expect(frame).toMatch(/^event: gateway-degraded\ndata: .*\n\n$/);
+    const dataLine = (frame ?? '').split('\n')[1].slice('data: '.length);
+    expect(() => {
+      JSON.parse(dataLine);
+    }).not.toThrow();
+  });
+
+  it('a throwing writer during broadcast does not abort delivery to other connections (mirrors SSE-BUG-002(3))', async () => {
+    const { service, subscriber } = await buildService();
+    const resA = makeRes();
+    const resB = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(resA));
+    await service.subscribe('run-b', 'org-b', asResponse(resB));
+    await flush();
+
+    resA.write.mockImplementationOnce(() => {
+      throw new Error('socket exploded');
+    });
+
+    expect(() => subscriber.emit('reconnecting')).not.toThrow();
+    await flush();
+
+    expect(resB._written.some((f) => f.startsWith('event: gateway-degraded'))).toBe(true);
+  });
+
+  it('a disconnected connection receives no further broadcast frames (removed from the tracked set)', async () => {
+    const { service, subscriber } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await flush();
+
+    res.emit('close');
+    await flush();
+    const before = res._written.length;
+
+    subscriber.emit('reconnecting');
+    await flush();
+
+    expect(res._written.length).toBe(before);
+  });
+});

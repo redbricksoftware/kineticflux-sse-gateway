@@ -40,6 +40,13 @@ type WriteFn = (ch: string, pf: ParsedFrame) => void;
 interface ConnEntry {
   /** Deliver a dispatched frame to this connection. */
   write: WriteFn;
+  /**
+   * RES-SSE-3/RES-SSE-4: deliver a pre-built, out-of-band gateway-level SSE
+   * frame to THIS connection, bypassing the per-channel/per-runId filtering
+   * `write` applies (a gateway event carries no channel or runId — see
+   * `broadcastGatewayEvent`). Backpressure-aware, same as `write`.
+   */
+  writeRaw: (frame: string) => void;
   /** Tear down THIS connection (idempotent — routes to its own cleanup()). */
   fail: () => void;
 }
@@ -81,6 +88,29 @@ export class SseFanoutService implements OnModuleInit {
    *  channel present here, so a never-subscribed (failed/hung/piggyback) channel
    *  never issues an UNSUBSCRIBE against a possibly-wedged subscriber. */
   private readonly subscribedChannels = new Set<string>();
+
+  /**
+   * RES-SSE-3/RES-SSE-4: every currently-live connection, regardless of which
+   * channel/run it is watching. Populated when a connection is admitted
+   * (mirrors `res.on('close', ...)` registration — added before the first
+   * await that could race a disconnect) and removed by cleanup(). Backs three
+   * needs that all want "every live connection, not scoped by channel":
+   * `broadcastGatewayEvent` (gateway-degraded/recovered/shutdown), the
+   * SIGTERM drain wait (RES-SSE-4a), and the process-wide soft connection
+   * ceiling (RES-SSE-4b, `allConnections.size`).
+   */
+  private readonly allConnections = new Set<ConnEntry>();
+
+  /**
+   * RES-SSE-3: true while a gateway-degraded broadcast has fired and no
+   * matching gateway-recovered has fired yet. ioredis's 'reconnecting' event
+   * can fire repeatedly during backoff for the SAME outage — this flag is
+   * what limits the broadcast to (at most) one gateway-degraded frame per
+   * outage episode per connection, and gates gateway-recovered so the
+   * subscriber's INITIAL connect-on-boot 'ready' (no preceding outage) never
+   * broadcasts a spurious "recovered".
+   */
+  private subscriberDegraded = false;
 
   constructor(
     @Inject(SUBSCRIBER_REDIS) private readonly subscriber: Redis,
@@ -141,6 +171,59 @@ export class SseFanoutService implements OnModuleInit {
         }
       }
     });
+
+    // RES-SSE-3: surface the SUBSCRIBER client's own connection health to every
+    // connected client. Before this, a Redis outage silently dropped every real
+    // event while the heartbeat kept the stream looking alive (SSE-GW-2) — the
+    // client had no signal to distinguish "healthy but quiet" from "degraded".
+    // 'reconnecting' can fire repeatedly during ioredis's backoff for the SAME
+    // outage; `subscriberDegraded` samples that down to one gateway-degraded
+    // broadcast per episode. 'ready' also fires on the subscriber's INITIAL
+    // connect at boot — only broadcast gateway-recovered when coming back from
+    // an actually-broadcasted degraded state, never on first connect.
+    this.subscriber.on('reconnecting', () => {
+      if (this.subscriberDegraded) return;
+      this.subscriberDegraded = true;
+      this.broadcastGatewayEvent('gateway-degraded', { reason: 'redis-reconnecting' });
+    });
+    this.subscriber.on('ready', () => {
+      if (!this.subscriberDegraded) return;
+      this.subscriberDegraded = false;
+      this.broadcastGatewayEvent('gateway-recovered', {});
+    });
+  }
+
+  /**
+   * RES-SSE-3/RES-SSE-4: pushes an out-of-band, gateway-level SSE event to
+   * EVERY currently-connected client, regardless of which run/channel it is
+   * watching — used for gateway-degraded/gateway-recovered (RES-SSE-3b, this
+   * file's subscriber listeners above) and gateway-shutdown (RES-SSE-4a).
+   *
+   * Wire format: `event: <eventType>\ndata: <json>\n\n` — the SAME SSE frame
+   * shape a run event uses, but with NO `runId` in the payload (these are not
+   * per-run events) and delivered via `writeRaw`, which bypasses the
+   * per-channel/per-runId filtering the ordinary `write` path applies. Web
+   * clients should treat these as INFORMATIONAL (e.g. a "reconnecting to live
+   * updates" banner) — never a substitute for the per-run event stream, which
+   * keeps flowing through the same `EventSource` once the underlying issue
+   * clears. Known event types as of RES-SSE-3/4:
+   *   - `gateway-degraded`  — data: { reason: 'redis-reconnecting' }
+   *   - `gateway-recovered` — data: {}
+   *   - `gateway-shutdown`  — data: { retryAfterMs: number } (RES-SSE-4a)
+   *
+   * Never throws: one connection's writer failing must not abort delivery to
+   * the rest (mirrors the per-channel dispatch loop in onModuleInit above,
+   * SSE-BUG-002(3)).
+   */
+  private broadcastGatewayEvent(eventType: string, data: Record<string, unknown>): void {
+    const frame = `event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const entry of this.allConnections) {
+      try {
+        entry.writeRaw(frame);
+      } catch (err) {
+        this.logger.error('SSE writer threw during gateway broadcast', { eventType, err });
+      }
+    }
   }
 
   /**
@@ -301,7 +384,15 @@ export class SseFanoutService implements OnModuleInit {
     // this connection, its `fail` routes to this connection's OWN idempotent
     // cleanup() so a peer (e.g. the first-writer whose SUBSCRIBE failed) can tear
     // down every writer that piggybacked onto a channel that never subscribed.
-    const entry: ConnEntry = { write: writer, fail: () => void cleanup() };
+    // RES-SSE-3/RES-SSE-4: `writeRaw` delivers an out-of-band gateway-level frame
+    // (see broadcastGatewayEvent) — same backpressure-aware path as `write`, but
+    // without the per-channel/runId filtering `writer` applies above.
+    const entry: ConnEntry = { write: writer, writeRaw: attemptWrite, fail: () => void cleanup() };
+    // RES-SSE-3/RES-SSE-4: track this connection for gateway-wide broadcasts, the
+    // SIGTERM drain wait, and the process-wide connection ceiling. Added as soon
+    // as the connection is registered (mirrors res.on('close', ...) above, which
+    // is also registered before any further await) — removed by cleanup() below.
+    this.allConnections.add(entry);
 
     const cleanup = async (): Promise<void> => {
       if (cleaned) return;
@@ -309,6 +400,7 @@ export class SseFanoutService implements OnModuleInit {
       if (hb.timer) clearInterval(hb.timer);
       if (idleTimer) clearTimeout(idleTimer);
       if (session.timer) clearTimeout(session.timer); // SSE-SEC-001-A: clear the absolute cap
+      this.allConnections.delete(entry); // RES-SSE-3/RES-SSE-4
       const set = this.channels.get(channel);
       set?.delete(entry);
       const isLast = !!set && set.size === 0;
@@ -394,6 +486,7 @@ export class SseFanoutService implements OnModuleInit {
         // (before the release await) so no late joiner attaches to a set whose
         // Redis SUBSCRIBE just failed.
         set.delete(entry);
+        this.allConnections.delete(entry); // RES-SSE-3/RES-SSE-4: bypasses cleanup() on this path
         const orphaned = [...set];
         this.channels.delete(channel);
         // Roll back OUR slot; `cleaned` is already true so the res.end() 'close'

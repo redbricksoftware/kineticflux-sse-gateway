@@ -104,6 +104,22 @@ never the configured host/URL — so they MUST still be blocked from external tr
 the infrastructure layer (LB/ingress source-IP allowlist or k8s NetworkPolicy) to
 prevent internet-visible Redis/svc-state inference (SSE-GW-6).
 
+### Gateway-level SSE events (RES-SSE-3b / RES-SSE-4a)
+In addition to per-run events (`event: <run-event-type>\ndata: <run-event-json>\n\n`,
+carrying `runId`), every stream can receive OUT-OF-BAND gateway-level events — same SSE
+frame shape, but informational and NOT scoped to any run:
+
+| Event | When | `data` payload |
+|---|---|---|
+| `gateway-degraded` | The SUBSCRIBER Redis client enters `reconnecting`. Sampled to at most one frame per outage episode per connection (ioredis's backoff can fire `reconnecting` repeatedly for the same outage). | `{ "reason": "redis-reconnecting" }` |
+| `gateway-recovered` | The subscriber re-enters `ready` AFTER a broadcasted `gateway-degraded` (never fires on the subscriber's initial boot connect). | `{}` |
+| `gateway-shutdown` | This pod is draining for SIGTERM (RES-SSE-4a). Browsers' `EventSource` auto-reconnects; combined with the `retry: 5000` hint sent at connect, clients land on another pod. | `{ "retryAfterMs": number }` |
+
+Treat these as informational (e.g. a "reconnecting to live updates" banner) — never a
+substitute for the per-run event stream, which keeps flowing on the same connection once
+the underlying issue clears. See `broadcastGatewayEvent` in `sseFanout.service.ts` for
+the canonical implementation.
+
 ### Git hooks (CFG-8)
 Run `npm run hooks:install` once after cloning. This installs the `.githooks/`
 pre-commit hook that auto-bumps the patch version on every commit.
