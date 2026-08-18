@@ -5,6 +5,7 @@ import { AppModule } from './app.module.js';
 import { validateBootEnv, nestFactoryOptions, configureApp } from './appBootstrap.js';
 import { validateNumericEnv } from './bootValidation.js';
 import { SERVICE_NAME } from './constants.js';
+import { installProcessGuards } from './process-guards.js';
 
 async function bootstrap(): Promise<void> {
   // Separate bootstrap logger — needed before the DI graph is up; the module provides
@@ -33,6 +34,15 @@ async function bootstrap(): Promise<void> {
   await app.listen(port);
   logger.log(`sse-gateway listening on :${port}`);
 }
+
+// RES-SSE-1: catches stray rejections/exceptions in the RUNTIME path (after
+// boot) that would otherwise crash the process and sever every active SSE
+// stream with zero drain. Installed synchronously, before bootstrap() is even
+// invoked, so nothing in the boot path runs unguarded. Deliberately separate
+// from the SSE-BUG-011 catch below, which is boot-only and produces a more
+// specific, structured log for a failed bootstrap() rather than the generic
+// fatal-crash message these guards emit.
+installProcessGuards();
 
 // SSE-BUG-011: surface a boot/misconfig failure as an explicit, structured fatal
 // exit rather than letting the rejected promise die via the unhandled-rejection
