@@ -17,11 +17,22 @@ svc's `/internal/runs/:id/owner` endpoint, keyed by `SVC_INTERNAL_TOKEN`.
 | `start` | `node dist/main.js` | Production start |
 | `start:dev` | `NODE_ENV=development nest start --watch` | Watch-mode dev start with pretty logs |
 | `test` | `NODE_OPTIONS=--experimental-vm-modules jest` | Run unit tests |
-| `typecheck` | `tsc -p tsconfig.test.json --noEmit` | Full type-check (src + test-support) |
-| `lint` | `eslint "{src,test-support}/**/*.ts"` | Lint |
-| `lint:fix` | `eslint "{src,test-support}/**/*.ts" --fix` | Lint + auto-fix |
-| `format` | `prettier --write "{src,test-support}/**/*.ts"` | Format |
+| `test:chaos` | `NODE_OPTIONS=--experimental-vm-modules jest --config jest.chaos.cjs` | Chaos smoke tier — real Docker deps taken down and back up (see below) |
+| `typecheck` | `tsc -p tsconfig.test.json --noEmit` | Full type-check (src + test-support + test) |
+| `lint` | `eslint "{src,test-support,test}/**/*.ts"` | Lint |
+| `lint:fix` | `eslint "{src,test-support,test}/**/*.ts" --fix` | Lint + auto-fix |
+| `format` | `prettier --write "{src,test-support,test}/**/*.ts"` | Format |
 | `hooks:install` | `git config core.hooksPath .githooks` | Install git hooks (run once after clone) |
+
+### Chaos smoke tier (RES-X-7)
+
+`npm run test:chaos` boots the real `AppModule` in-process against **testcontainers**
+Redis and then injects real faults — Redis unreachable at boot, Redis dying under a
+live SSE client, svc unreachable — to prove the RES-SSE-1/2/3 behaviors against a
+real ioredis reconnect and a real ECONNREFUSED rather than a mock. It needs a Docker
+daemon, has its own jest config (`jest.chaos.cjs`, `testRegex` on
+`test/chaos/*.chaos-spec.ts`), and is deliberately **not** part of `npm test` so the
+dev loop stays Docker-free. Scenario-by-scenario detail: [`test/chaos/README.md`](test/chaos/README.md).
 
 ## Environment variables
 

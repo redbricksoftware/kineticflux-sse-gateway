@@ -4,6 +4,6 @@
     "rootDir": ".",
     "types": ["jest", "node"]
   },
-  "include": ["src/**/*", "test-support/**/*"],
+  "include": ["src/**/*", "test-support/**/*", "test/**/*"],
   "exclude": ["dist", "node_modules"]
 }
