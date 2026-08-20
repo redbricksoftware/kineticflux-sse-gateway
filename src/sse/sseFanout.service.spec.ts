@@ -1081,6 +1081,87 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
       expect(slots.release).not.toHaveBeenCalled();
       expect(subscriber.isSubscribed('kf:run:run-fast')).toBe(true);
     });
+
+    // D-F3: the deadline FIRES *and then* the underlying SUBSCRIBE RESOLVES LATE — the
+    // exact interaction subscribeWithDeadline's JSDoc reasons about ("A SUBSCRIBE that
+    // RESOLVES late leaves at most one orphaned Redis subscription with no `channels`
+    // entry ... the next viewer's SUBSCRIBE — idempotent server-side — re-adopts the
+    // channel ... a late resolve needs no compensating UNSUBSCRIBE here"). Neighboring
+    // tests cover the pieces separately: the hang-past-deadline fail-fast (SUBSCRIBE
+    // never settles), the resolve-BEFORE-deadline healthy path, and late resolves
+    // triggered by client/first-writer CLOSE rather than the deadline. This one pins the
+    // documented self-heal for deadline-reject THEN late-resolve.
+    it('re-adopts an orphaned channel after the deadline fires and the SUBSCRIBE then resolves late (no double-release, no compensating UNSUBSCRIBE)', async () => {
+      process.env.SSE_SUBSCRIBE_TIMEOUT_MS = '10000';
+      process.env.SSE_IDLE_TIMEOUT_MS = '600000'; // idle reaper an order of magnitude away — isolate the deadline
+      const { service, subscriber, slots, logger } = await buildService();
+
+      const channel = runEventsChannel('run-dl-lr');
+      // First-writer's SUBSCRIBE hangs past the deadline, then RESOLVES LATE (models
+      // ioredis finally landing the server ACK only AFTER subscribeWithDeadline already
+      // rejected at the deadline — the maxRetriesPerRequest:null / no-commandTimeout
+      // subscriber can pend arbitrarily long).
+      let resolveSubscribe!: () => void;
+      subscriber.subscribe.mockImplementationOnce(
+        () =>
+          new Promise<void>((r) => {
+            resolveSubscribe = r;
+          }),
+      );
+
+      const resA = makeRes(); // first-writer, suspends on the pending SUBSCRIBE
+      void service.subscribe('run-dl-lr', 'org-abc', asResponse(resA));
+      await Promise.resolve(); // reach the pending subscribe
+      expect(subscriber.subscribe).toHaveBeenCalledTimes(1);
+
+      // Cross the deadline: subscribeWithDeadline rejects → the fail-fast releases A's
+      // slot ONCE, ends A, and deletes the channel from the map. subscribedChannels was
+      // never populated (the SUBSCRIBE had not resolved), so NO UNSUBSCRIBE is issued.
+      jest.advanceTimersByTime(10_000);
+      await flush(10);
+      expect(resA.end).toHaveBeenCalled();
+      expect(slots.release).toHaveBeenCalledTimes(1);
+      expect(subscriber.unsubscribe).not.toHaveBeenCalled();
+      expect(logger.calls).toContainEqual(
+        expect.objectContaining({
+          level: 'error',
+          message: 'SSE subscribe failed',
+          meta: expect.objectContaining({ channel, timedOut: true }) as unknown,
+        }),
+      );
+
+      // NOW the underlying SUBSCRIBE resolves LATE. Per the JSDoc this is a silent
+      // no-op: Promise.race already settled on the timeout rejection, so the late
+      // resolution is swallowed — no crash, no double-release, and (deliberately) NO
+      // compensating UNSUBSCRIBE. The orphaned Redis subscription self-heals on the next
+      // viewer instead.
+      expect(() => resolveSubscribe()).not.toThrow();
+      await flush(10);
+      expect(slots.release).toHaveBeenCalledTimes(1); // NOT double-released by the late resolve
+      expect(subscriber.unsubscribe).not.toHaveBeenCalled(); // no compensating UNSUBSCRIBE at the late resolve
+
+      // Self-heal: a LATER viewer of the same run finds a CLEAN map (the fail-fast
+      // deleted the channel), so it is elected a FRESH first-writer and issues its OWN
+      // idempotent SUBSCRIBE — re-adopting the channel. Exactly one live SUBSCRIBE
+      // afterward, and run events fan out to it.
+      const resC = makeRes();
+      await service.subscribe('run-dl-lr', 'org-abc', asResponse(resC));
+      await flush(10);
+      expect(subscriber.subscribe).toHaveBeenCalledTimes(2); // C re-elected first-writer → its own SUBSCRIBE
+      expect(subscriber.isSubscribed(channel)).toBe(true); // exactly one live subscription
+      expect(resC.end).not.toHaveBeenCalled();
+
+      subscriber.emit('message', channel, JSON.stringify({ type: 'vertex-started', runId: 'run-dl-lr' }));
+      await flush(10);
+      expect(resC._written.some((f) => f.includes('vertex-started'))).toBe(true);
+
+      // And the re-adopted subscription is tracked: when C leaves, exactly one UNSUBSCRIBE
+      // fires (proving there is a single live subscription, not a leak).
+      resC.emit('close');
+      await flush(10);
+      expect(subscriber.unsubscribe).toHaveBeenCalledTimes(1);
+      expect(subscriber.unsubscribe).toHaveBeenCalledWith(channel);
+    });
   });
 
   // ── SSE-BUG-002(1): a hung/wedged subscriber must never pin a socket or leak a slot ──
