@@ -1,6 +1,6 @@
 {
   "name": "@kineticflux/sse-gateway",
-  "version": "0.1.88",
+  "version": "0.1.89",
   "private": true,
   "type": "module",
   "engines": {
@@ -22,19 +22,19 @@
   "dependencies": {
     "@kineticflux/logger": "github:redbricksoftware/kineticflux-logger",
     "@kineticflux/shared-dto": "github:redbricksoftware/kineticflux-shared-dto",
-    "@nestjs/common": "^11.1.24",
-    "@nestjs/core": "^11.1.24",
-    "@nestjs/jwt": "^11.0.2",
-    "@nestjs/platform-express": "^11.1.24",
-    "helmet": "^8.2.0",
-    "ioredis": "^5.11.0",
+    "@nestjs/common": "^12.6.3",
+    "@nestjs/core": "^12.6.3",
+    "@nestjs/jwt": "^12.0.5",
+    "@nestjs/platform-express": "^12.6.3",
+    "helmet": "^9.0.0",
+    "ioredis": "^6.1.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2"
   },
   "devDependencies": {
     "@kineticflux/eslint-config": "github:redbricksoftware/kineticflux-eslint-config",
-    "@nestjs/cli": "^11.0.21",
-    "@nestjs/testing": "^11.1.24",
+    "@nestjs/cli": "^12.0.15",
+    "@nestjs/testing": "^12.6.3",
     "@testcontainers/redis": "^12.1.0",
     "@types/express": "^5.0.6",
     "@types/jest": "^30.0.0",

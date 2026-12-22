@@ -36,7 +36,7 @@ import { bootGateway, signAccessToken, streamRoute, type BootedGateway } from '.
 describe('CHAOS: Redis dies with a live SSE client (RES-X-7 / RES-SSE-3b)', () => {
   jest.setTimeout(240_000);
 
-  const ORG = '11111111-1111-1111-1111-111111111111';
+  const ORG = '11111111-1111-4111-8111-111111111111';
   const RUN = randomUUID();
   const CHANNEL = `kf:run:${RUN}`;
 

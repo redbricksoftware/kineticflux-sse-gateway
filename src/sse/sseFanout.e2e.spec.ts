@@ -22,9 +22,9 @@ import { GlobalExceptionFilter } from '../httpException.filter.js';
 // — so a removed @UseGuards, a dropped ParseUUIDPipe, or a missing RBAC check
 // would ship green. This drives the real NestJS request pipeline via supertest.
 const TEST_SECRET = 'a'.repeat(48);
-const ORG = '11111111-1111-1111-1111-111111111111';
-const OTHER_ORG = '22222222-2222-2222-2222-222222222222';
-const RUN = '33333333-3333-3333-3333-333333333333';
+const ORG = '11111111-1111-4111-8111-111111111111';
+const OTHER_ORG = '22222222-2222-4222-8222-222222222222';
+const RUN = '33333333-3333-4333-8333-333333333333';
 const ROUTE = (org: string, run: string): string => `/organizations/${org}/runs/${run}/events`;
 
 interface OwnershipMock {
