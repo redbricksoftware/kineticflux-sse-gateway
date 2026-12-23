@@ -69,11 +69,9 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
   private readonly heartbeatMs = parseNumericEnv('SSE_HEARTBEAT_MS', 15_000);
   private readonly idleTimeoutMs = parseNumericEnv('SSE_IDLE_TIMEOUT_MS', 10 * 60 * 1000);
   // SSE-SEC-001 Part A: an ABSOLUTE per-session ceiling (never reset by activity).
-  // At the cap the stream closes and the browser EventSource reconnects, re-running
-  // the full auth + run-ownership guard with a fresh token — bounding how long a
-  // revoked/expired principal can keep a live stream. MUST be <= the access-token
-  // TTL (JWT_ACCESS_EXPIRES_IN) for that re-auth guarantee to hold; default aligns
-  // to the ~15-min access-token TTL.
+  // At the cap, or when the token expires if that is sooner (sse-gateway-001-01), the
+  // stream closes and web opens a new one, re-running the full auth + run-ownership
+  // guard with a fresh token.
   private readonly maxSessionMs = parseNumericEnv('SSE_MAX_SESSION_MS', DEFAULT_MAX_SESSION_MS);
   // SSE-BUG-002 part 2: hard deadline on the first-writer SUBSCRIBE — see
   // subscribeWithDeadline(). Generous enough to ride out a normal ioredis reconnect
@@ -350,7 +348,10 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
     }
   }
 
-  async subscribe(runId: string, orgId: string, res: Response): Promise<void> {
+  /**
+   * @param expiresAtMs when the access token of the request expires: the stream ends then at the latest.
+   */
+  async subscribe(runId: string, orgId: string, res: Response, expiresAtMs: number): Promise<void> {
     // RES-SSE-4a: reject NEW streams once draining for shutdown — this pod is
     // going away within `shutdownDrainMs` regardless, so route the client to a
     // different pod immediately instead of admitting a stream (and consuming
@@ -663,11 +664,13 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
 
     // SSE-SEC-001 Part A: absolute one-shot cap — NOT reset by writes/heartbeats,
     // unlike the idle timer. A continuously-active stream that never idles still
-    // closes here, forcing the EventSource to reconnect through the full auth +
-    // ownership guard (bounding revoked/expired-principal staleness to one window).
-    session.timer = setTimeout(() => {
-      this.logger.warn('SSE connection reached the absolute session cap; closing for re-auth', { channel });
-      void cleanup();
-    }, this.maxSessionMs);
+    // closes here, so web has to come back through the full auth + ownership guard.
+    session.timer = setTimeout(
+      () => {
+        this.logger.log('SSE connection reached the session cap or the expiry of its token; closing for re-auth', { channel });
+        void cleanup();
+      },
+      Math.min(this.maxSessionMs, expiresAtMs - Date.now()),
+    );
   }
 }

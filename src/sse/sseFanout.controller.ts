@@ -73,6 +73,6 @@ export class SseFanoutController {
     }
     if (runOrg === null || runOrg !== orgId) throw new ForbiddenException();
 
-    await this.fanout.subscribe(flowRunId, orgId, res);
+    await this.fanout.subscribe(flowRunId, orgId, res, user.expiresAtMs);
   }
 }

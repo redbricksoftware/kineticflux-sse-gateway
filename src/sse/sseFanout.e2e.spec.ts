@@ -31,7 +31,7 @@ interface OwnershipMock {
   getRunOrg: jest.Mock<Promise<string | null>, [flowRunId: string, requestId?: string, orgId?: string, userId?: string]>;
 }
 interface FanoutMock {
-  subscribe: jest.Mock<Promise<void>, [runId: string, orgId: string, res: Response]>;
+  subscribe: jest.Mock<Promise<void>, [runId: string, orgId: string, res: Response, expiresAtMs: number]>;
 }
 
 describe('SseFanoutController (HTTP e2e — guard + pipe + RBAC + ownership)', () => {
@@ -40,13 +40,13 @@ describe('SseFanoutController (HTTP e2e — guard + pipe + RBAC + ownership)', (
   let ownership: OwnershipMock;
   let fanout: FanoutMock;
 
-  const sign = (payload: object): Promise<string> => jwt.signAsync(payload, { secret: TEST_SECRET, algorithm: 'HS256' });
+  const sign = (payload: object): Promise<string> => jwt.signAsync(payload, { secret: TEST_SECRET, algorithm: 'HS256', expiresIn: '15m' });
   const memberToken = (orgId: string, permissions: PermissionENUM[]): Promise<string> => sign({ sub: 'user-1', userPermissions: [{ organizationId: orgId, permissions }] });
 
   beforeAll(async () => {
     ownership = { getRunOrg: jest.fn<Promise<string | null>, [string, (string | undefined)?, (string | undefined)?, (string | undefined)?]>().mockResolvedValue(ORG) };
     fanout = {
-      subscribe: jest.fn<Promise<void>, [string, string, Response]>((_runId, _orgId, res) => {
+      subscribe: jest.fn<Promise<void>, [string, string, Response, number]>((_runId, _orgId, res) => {
         // Happy path: everything upstream passed — end a 200 so supertest doesn't hang on the SSE stream.
         res.statusCode = 200;
         res.end();
@@ -173,7 +173,7 @@ describe('SseFanoutController (HTTP e2e — guard + pipe + RBAC + ownership)', (
       .set('Authorization', `Bearer ${token}`)
       .expect(200);
     expect(ownership.getRunOrg).toHaveBeenCalledWith(RUN, undefined, ORG, 'user-1');
-    expect(fanout.subscribe).toHaveBeenCalledWith(RUN, ORG, expect.anything());
+    expect(fanout.subscribe).toHaveBeenCalledWith(RUN, ORG, expect.anything(), jwt.decode<{ exp: number }>(token).exp * 1000);
   });
 
   // ── SSE-SEC-006 / SSE-BUG-006 / SSE-ARCH-007: rate-limited → 429, not 403 ─────

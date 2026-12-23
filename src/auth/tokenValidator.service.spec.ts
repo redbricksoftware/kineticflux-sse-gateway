@@ -10,7 +10,7 @@ describe('TokenValidatorService (local JWT verify, MEDIUM-3)', () => {
   const jwt = new JwtService({ secret: SECRET });
   const service = new TokenValidatorService(jwt);
 
-  const sign = (payload: object) => jwt.signAsync(payload, { secret: SECRET });
+  const sign = (payload: object) => jwt.signAsync(payload, { secret: SECRET, expiresIn: '15m' });
 
   it('verifies locally and returns userId + full per-scope permission entries, including the platform (null-org) bucket (SSE-ARCH-001)', async () => {
     const token = await sign({
@@ -24,6 +24,7 @@ describe('TokenValidatorService (local JWT verify, MEDIUM-3)', () => {
 
     await expect(service.validate(`Bearer ${token}`)).resolves.toEqual({
       userId: 'user-1',
+      expiresAtMs: expect.any(Number) as number,
       userPermissions: [
         { organizationId: 'org-1', permissions: [PermissionENUM.FLOW_READ] },
         { organizationId: 'org-2', permissions: [] },
@@ -32,10 +33,20 @@ describe('TokenValidatorService (local JWT verify, MEDIUM-3)', () => {
     });
   });
 
+  it('says when the token expires, and refuses one that never does (sse-gateway-001-01)', async () => {
+    const exp = Math.floor(Date.now() / 1000) + 60;
+    const token = await jwt.signAsync({ sub: 'user-1', exp }, { secret: SECRET });
+    await expect(service.validate(`Bearer ${token}`)).resolves.toMatchObject({ expiresAtMs: exp * 1000 });
+
+    const forever = await jwt.signAsync({ sub: 'user-1' }, { secret: SECRET });
+    await expect(service.validate(`Bearer ${forever}`)).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
   it('defaults a missing/malformed permissions array on an entry to empty rather than dropping the entry', async () => {
     const token = await sign({ sub: 'user-1', userPermissions: [{ organizationId: 'org-1' }] });
     await expect(service.validate(`Bearer ${token}`)).resolves.toEqual({
       userId: 'user-1',
+      expiresAtMs: expect.any(Number) as number,
       userPermissions: [{ organizationId: 'org-1', permissions: [] }],
     });
   });
@@ -44,6 +55,7 @@ describe('TokenValidatorService (local JWT verify, MEDIUM-3)', () => {
     const token = await sign({ sub: 'user-1', userPermissions: [] });
     await expect(service.validate(`Bearer ${token}`)).resolves.toEqual({
       userId: 'user-1',
+      expiresAtMs: expect.any(Number) as number,
       userPermissions: [],
     });
   });
@@ -81,7 +93,7 @@ describe('TokenValidatorService with the REAL JwtModule options (SSE-TEST-001, S
   const service = new TokenValidatorService(realJwt);
 
   it('accepts an HS256-signed token (the pinned algorithm)', async () => {
-    const token = await realJwt.signAsync({ sub: 'user-hs256' }, { secret: REAL_SECRET, algorithm: 'HS256' });
+    const token = await realJwt.signAsync({ sub: 'user-hs256' }, { secret: REAL_SECRET, expiresIn: '15m', algorithm: 'HS256' });
     await expect(service.validate(`Bearer ${token}`)).resolves.toMatchObject({ userId: 'user-hs256' });
   });
 

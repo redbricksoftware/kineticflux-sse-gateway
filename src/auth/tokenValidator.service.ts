@@ -12,11 +12,14 @@ export interface ValidatedUser {
    * to check a specific permission rather than reading this array directly.
    */
   userPermissions: UserPermissionEntry[];
+  /** When the access token expires. A stream must not outlive it (sse-gateway-001-01). */
+  expiresAtMs: number;
 }
 
 /** Shape of the svc access-token payload we rely on (accessToken.strategy.ts). */
 interface AccessTokenClaims {
   sub?: string;
+  exp?: number;
   userPermissions?: Array<{ organizationId: string | null; permissions?: PermissionENUM[] }>;
 }
 
@@ -43,7 +46,8 @@ export class TokenValidatorService {
     }
 
     const userId = payload.sub;
-    if (!userId) throw new UnauthorizedException();
+    // svc gives every access token an expiry, and verifyAsync lets one without it through.
+    if (!userId || typeof payload.exp !== 'number') throw new UnauthorizedException();
 
     // The access token carries one userPermissions entry per scope: one per org
     // the user has an active membership/grant in, plus an optional platform-level
@@ -80,6 +84,6 @@ export class TokenValidatorService {
       .filter((e): e is { organizationId: string | null; permissions?: PermissionENUM[] } => !!e && (e.organizationId === null || (typeof e.organizationId === 'string' && e.organizationId.length > 0)))
       .map((e) => ({ organizationId: e.organizationId, permissions: Array.isArray(e.permissions) ? e.permissions : [] }));
 
-    return { userId, userPermissions };
+    return { userId, userPermissions, expiresAtMs: payload.exp * 1000 };
   }
 }

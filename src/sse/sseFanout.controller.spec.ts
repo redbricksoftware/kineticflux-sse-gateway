@@ -6,8 +6,10 @@ import type { SseFanoutService } from './sseFanout.service.js';
 import { RunOwnershipRateLimitedError, type RunOwnershipService } from './runOwnership.service.js';
 import type { UserPermissionEntry } from '../auth/permissionEvaluator.js';
 
+const expiresAtMs = 1_900_000_000_000;
+
 function makeReq(user: { userId: string; userPermissions: UserPermissionEntry[] }): Request {
-  return { user, headers: {} } as unknown as Request;
+  return { user: { ...user, expiresAtMs }, headers: {} } as unknown as Request;
 }
 
 const res = {} as Response;
@@ -54,7 +56,7 @@ describe('SseFanoutController', () => {
       await controller.stream(orgA, runId, req, res);
 
       expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA, 'u1');
-      expect(fanout.subscribe).toHaveBeenCalledWith(runId, orgA, res);
+      expect(fanout.subscribe).toHaveBeenCalledWith(runId, orgA, res, expiresAtMs);
     });
 
     it('honors a platform-scoped (organizationId: null) FLOW_READ grant for any org', async () => {
@@ -63,7 +65,7 @@ describe('SseFanoutController', () => {
 
       await controller.stream(orgA, runId, req, res);
 
-      expect(fanout.subscribe).toHaveBeenCalledWith(runId, orgA, res);
+      expect(fanout.subscribe).toHaveBeenCalledWith(runId, orgA, res, expiresAtMs);
     });
 
     it('honors the SUPER_ADMIN_SUPER_ADMIN wildcard even without an explicit FLOW_READ grant', async () => {
@@ -72,7 +74,7 @@ describe('SseFanoutController', () => {
 
       await controller.stream(orgA, runId, req, res);
 
-      expect(fanout.subscribe).toHaveBeenCalledWith(runId, orgA, res);
+      expect(fanout.subscribe).toHaveBeenCalledWith(runId, orgA, res, expiresAtMs);
     });
   });
 
@@ -105,7 +107,7 @@ describe('SseFanoutController', () => {
       await controller.stream(orgA, runId, req, res);
 
       expect(ownership.getRunOrg).toHaveBeenCalledWith(runId, undefined, orgA, 'u1');
-      expect(fanout.subscribe).toHaveBeenCalledWith(runId, orgA, res);
+      expect(fanout.subscribe).toHaveBeenCalledWith(runId, orgA, res, expiresAtMs);
     });
   });
 

@@ -27,7 +27,7 @@ describe('SseAuthGuard', () => {
   });
 
   it('returns true and sets req.user on valid token', async () => {
-    const user: ValidatedUser = { userId: 'user-1', userPermissions: [{ organizationId: 'org-1', permissions: [] }] };
+    const user: ValidatedUser = { userId: 'user-1', expiresAtMs: 1, userPermissions: [{ organizationId: 'org-1', permissions: [] }] };
     validate.mockResolvedValueOnce(user);
 
     const { ctx, req } = makeCtx({ authorization: 'Bearer valid-token' });

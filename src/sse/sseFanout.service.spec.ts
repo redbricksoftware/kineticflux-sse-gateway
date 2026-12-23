@@ -152,6 +152,9 @@ function connIdFromCall(slots: MockSlots, callIndex = 0): string {
   return call[1];
 }
 
+/** `expiresAtMs` of a token that outlives every test. */
+const NEVER = Infinity;
+
 describe('SseFanoutService', () => {
   let service: SseFanoutService;
   let redis: MockRedis;
@@ -166,7 +169,7 @@ describe('SseFanoutService', () => {
 
   it('subscribes to the correct channel and writes SSE frames for incoming messages', async () => {
     const res = makeRes();
-    void service.subscribe('run-123', 'org-abc', asResponse(res));
+    void service.subscribe('run-123', 'org-abc', asResponse(res), NEVER);
     await flush();
 
     redis.emit('message', 'kf:run:run-123', JSON.stringify({ type: 'vertex-started', runId: 'run-123', vertexId: 'v1' }));
@@ -181,7 +184,7 @@ describe('SseFanoutService', () => {
 
   it('admits via OrgSlotAccountingService with a unique per-connection id (SSE-PERF-001)', async () => {
     const res = makeRes();
-    await service.subscribe('run-po', 'org-abc', asResponse(res));
+    await service.subscribe('run-po', 'org-abc', asResponse(res), NEVER);
 
     expect(slots.admit).toHaveBeenCalledTimes(1);
     expect(slots.admit).toHaveBeenCalledWith('org-abc', expect.any(String));
@@ -190,7 +193,7 @@ describe('SseFanoutService', () => {
   it('subscribes to the channel derived from the shared prefix (MEDIUM-4)', async () => {
     const res = makeRes();
     const runId = 'run-xyz';
-    void service.subscribe(runId, 'org-abc', asResponse(res));
+    void service.subscribe(runId, 'org-abc', asResponse(res), NEVER);
     await flush();
     redis.emit('message', runEventsChannel(runId), JSON.stringify({ type: 'run-finished', runId }));
     await flush();
@@ -201,7 +204,7 @@ describe('SseFanoutService', () => {
   it('strips CR/LF from the event type before writing the SSE frame (MEDIUM-5)', async () => {
     const res = makeRes();
     const runId = 'run-evil';
-    void service.subscribe(runId, 'org-abc', asResponse(res));
+    void service.subscribe(runId, 'org-abc', asResponse(res), NEVER);
     await flush();
 
     const evil = JSON.stringify({ type: 'run-finished\ndata: injected', runId });
@@ -216,7 +219,7 @@ describe('SseFanoutService', () => {
   it('re-encodes a lone CR in the payload as a data-line boundary (SSE-SEC-008)', async () => {
     const res = makeRes();
     const runId = 'run-cr';
-    void service.subscribe(runId, 'org-abc', asResponse(res));
+    void service.subscribe(runId, 'org-abc', asResponse(res), NEVER);
     await flush();
 
     // A non-conforming publisher emits a raw CR as JSON inter-token whitespace:
@@ -236,7 +239,7 @@ describe('SseFanoutService', () => {
   it('SSE-GW-9: missing/non-string type produces event: message (not event: undefined/null/123)', async () => {
     const res = makeRes();
     const runId = 'run-undef-type';
-    void service.subscribe(runId, 'org-abc', asResponse(res));
+    void service.subscribe(runId, 'org-abc', asResponse(res), NEVER);
     await flush();
 
     // No type field — should produce `event: message`
@@ -269,11 +272,11 @@ describe('SseFanoutService', () => {
     const resA = makeRes();
     const resB = makeRes();
     const resC = makeRes();
-    void service.subscribe('run-po', 'org-abc', asResponse(resA));
+    void service.subscribe('run-po', 'org-abc', asResponse(resA), NEVER);
     await flush();
-    void service.subscribe('run-po', 'org-abc', asResponse(resB));
+    void service.subscribe('run-po', 'org-abc', asResponse(resB), NEVER);
     await flush();
-    void service.subscribe('run-po', 'org-abc', asResponse(resC));
+    void service.subscribe('run-po', 'org-abc', asResponse(resC), NEVER);
     await flush();
 
     parseSpy.mockClear(); // reset after subscribe setup
@@ -295,7 +298,7 @@ describe('SseFanoutService', () => {
 
   it('unsubscribes and ends response on run-finished event', async () => {
     const res = makeRes();
-    void service.subscribe('run-456', 'org-abc', asResponse(res));
+    void service.subscribe('run-456', 'org-abc', asResponse(res), NEVER);
     await flush();
 
     redis.emit('message', 'kf:run:run-456', JSON.stringify({ type: 'run-finished', runId: 'run-456' }));
@@ -312,7 +315,7 @@ describe('SseFanoutService', () => {
   // regression that hardcoded a different string would fail this test.
   it('ssefanoutser-1-1: a message typed as the shared-sourced RUN_FINISHED_EVENT_TYPE triggers proactive cleanup', async () => {
     const res = makeRes();
-    void service.subscribe('run-sentinel', 'org-abc', asResponse(res));
+    void service.subscribe('run-sentinel', 'org-abc', asResponse(res), NEVER);
     await flush();
 
     redis.emit('message', runEventsChannel('run-sentinel'), JSON.stringify({ type: RUN_FINISHED_EVENT_TYPE, runId: 'run-sentinel' }));
@@ -330,7 +333,7 @@ describe('SseFanoutService', () => {
     const { service: svc2 } = await buildService({ slots: deniedSlots });
 
     const res = makeRes();
-    await svc2.subscribe('r1', 'o1', asResponse(res));
+    await svc2.subscribe('r1', 'o1', asResponse(res), NEVER);
 
     expect(deniedSlots.admit).toHaveBeenCalledWith('o1', expect.any(String));
     expect(res.statusCode).toBe(429);
@@ -351,7 +354,7 @@ describe('SseFanoutService', () => {
     const { service: svc } = await buildService({ slots: deniedSlots });
 
     const res = makeRes();
-    await svc.subscribe('r1', 'o1', asResponse(res));
+    await svc.subscribe('r1', 'o1', asResponse(res), NEVER);
 
     expect(res.statusCode).toBe(429);
     // Reports 77 (admit()'s enforced count) — NOT 50 (the ambient SSE_PER_ORG_LIMIT).
@@ -365,7 +368,7 @@ describe('SseFanoutService', () => {
     const { service: svc3 } = await buildService({ slots: failOpenSlots });
 
     const res = makeRes();
-    await svc3.subscribe('run-gw8', 'org-gw8', asResponse(res));
+    await svc3.subscribe('run-gw8', 'org-gw8', asResponse(res), NEVER);
     await flush();
 
     expect(res.statusCode).toBe(200);
@@ -374,7 +377,7 @@ describe('SseFanoutService', () => {
 
   it('cleans up on client disconnect (res close event) and releases the slot with the SAME connId used to admit', async () => {
     const res = makeRes();
-    await service.subscribe('run-789', 'org-abc', asResponse(res));
+    await service.subscribe('run-789', 'org-abc', asResponse(res), NEVER);
     await flush();
     const connId = connIdFromCall(slots);
 
@@ -387,7 +390,7 @@ describe('SseFanoutService', () => {
 
   it('filters messages from other channels (wrong ch argument)', async () => {
     const res = makeRes();
-    void service.subscribe('run-aaa', 'org-abc', asResponse(res));
+    void service.subscribe('run-aaa', 'org-abc', asResponse(res), NEVER);
     await flush();
 
     redis.emit('message', 'kf:run:run-OTHER', JSON.stringify({ type: 'vertex-started', runId: 'run-OTHER' }));
@@ -401,7 +404,7 @@ describe('SseFanoutService', () => {
 
   it('does not double-cleanup on concurrent close and run-finished', async () => {
     const res = makeRes();
-    void service.subscribe('run-dc', 'org-abc', asResponse(res));
+    void service.subscribe('run-dc', 'org-abc', asResponse(res), NEVER);
     await flush();
 
     redis.emit('message', 'kf:run:run-dc', JSON.stringify({ type: 'run-finished', runId: 'run-dc' }));
@@ -415,7 +418,7 @@ describe('SseFanoutService', () => {
   it('logs unparseable messages via KFLogger with channel + length only (LOW-3)', async () => {
     const { service: svc3, subscriber: sub3, logger } = await buildService();
     const res = makeRes();
-    void svc3.subscribe('run-bad', 'org-abc', asResponse(res));
+    void svc3.subscribe('run-bad', 'org-abc', asResponse(res), NEVER);
     await flush();
 
     sub3.emit('message', 'kf:run:run-bad', 'not-json{');
@@ -446,7 +449,7 @@ describe('SseFanoutService', () => {
   it('ssefanoutser-1-3: byteLength reports UTF-8 bytes (Buffer.byteLength), not string .length, for a multi-byte payload', async () => {
     const { service: svc, subscriber: sub, logger } = await buildService();
     const res = makeRes();
-    void svc.subscribe('run-mb', 'org-abc', asResponse(res));
+    void svc.subscribe('run-mb', 'org-abc', asResponse(res), NEVER);
     await flush();
 
     // Unparseable AND multi-byte: the euro sign is 1 UTF-16 code unit but 3 UTF-8 bytes.
@@ -480,9 +483,9 @@ describe('SseFanoutService', () => {
     const resB = makeRes();
 
     // Both subscribe to the same runId on the same service instance.
-    void service.subscribe('run-mv', 'org-abc', asResponse(resA));
+    void service.subscribe('run-mv', 'org-abc', asResponse(resA), NEVER);
     await flush();
-    void service.subscribe('run-mv', 'org-abc', asResponse(resB));
+    void service.subscribe('run-mv', 'org-abc', asResponse(resB), NEVER);
     await flush();
 
     // SUBSCRIBE should have been called exactly ONCE (second call reuses the channel).
@@ -522,9 +525,9 @@ describe('SseFanoutService', () => {
     expect(redis.listenerCount('message')).toBe(1);
 
     // Opening several more subscriptions must NOT add more listeners.
-    void service.subscribe('run-s1', 'org-x', asResponse(makeRes()));
-    void service.subscribe('run-s2', 'org-x', asResponse(makeRes()));
-    void service.subscribe('run-s3', 'org-x', asResponse(makeRes()));
+    void service.subscribe('run-s1', 'org-x', asResponse(makeRes()), NEVER);
+    void service.subscribe('run-s2', 'org-x', asResponse(makeRes()), NEVER);
+    void service.subscribe('run-s3', 'org-x', asResponse(makeRes()), NEVER);
     await flush();
 
     expect(redis.listenerCount('message')).toBe(1);
@@ -543,7 +546,7 @@ describe('SseFanoutService', () => {
 
     const res = makeRes();
     // Start subscribe — it will block on the pending subscribe promise.
-    const subscribePromise = service.subscribe('run-gw1', 'org-abc', asResponse(res));
+    const subscribePromise = service.subscribe('run-gw1', 'org-abc', asResponse(res), NEVER);
 
     // Drain the microtasks up to (but not including) the subscribe resolution.
     await Promise.resolve();
@@ -582,7 +585,7 @@ describe('SseFanoutService', () => {
       );
 
       const res = makeRes();
-      const subscribePromise = svc.subscribe('run-leak', 'org-abc', asResponse(res));
+      const subscribePromise = svc.subscribe('run-leak', 'org-abc', asResponse(res), NEVER);
 
       // Drain microtasks up to (but not including) the subscribe resolution.
       await Promise.resolve();
@@ -617,7 +620,7 @@ describe('SseFanoutService', () => {
 
       const res = makeRes();
       // Must resolve (not throw) even though subscribe rejected.
-      await expect(service.subscribe('run-fail', 'org-abc', asResponse(res))).resolves.toBeUndefined();
+      await expect(service.subscribe('run-fail', 'org-abc', asResponse(res), NEVER)).resolves.toBeUndefined();
       await flush(); // drain the 'close' cascade from res.end() (this is exactly what the old mock masked)
 
       const connId = connIdFromCall(slots);
@@ -634,7 +637,7 @@ describe('SseFanoutService', () => {
       // must trigger a brand-new SUBSCRIBE (proving the map entry was removed).
       redis.subscribe.mockResolvedValueOnce(undefined);
       const res2 = makeRes();
-      void service.subscribe('run-fail', 'org-abc', asResponse(res2));
+      void service.subscribe('run-fail', 'org-abc', asResponse(res2), NEVER);
       await flush();
       expect(redis.subscribe).toHaveBeenCalledWith('kf:run:run-fail');
       expect(redis.subscribe).toHaveBeenCalledTimes(2); // first (rejected) + second (fresh)
@@ -650,7 +653,7 @@ describe('SseFanoutService', () => {
       );
 
       const res = makeRes();
-      const subscribePromise = service.subscribe('run-race', 'org-abc', asResponse(res));
+      const subscribePromise = service.subscribe('run-race', 'org-abc', asResponse(res), NEVER);
 
       await Promise.resolve(); // let subscribe() reach the pending subscriber.subscribe() await
 
@@ -681,11 +684,11 @@ describe('SseFanoutService', () => {
     const resB = makeRes();
 
     // A becomes the first writer and suspends at `await subscriber.subscribe`.
-    const pA = service.subscribe('run-ff', 'org-abc', asResponse(resA));
+    const pA = service.subscribe('run-ff', 'org-abc', asResponse(resA), NEVER);
     await Promise.resolve(); // A passes admit(), registers writerA, reaches the pending subscribe
 
     // B arrives during A's pending subscribe → piggybacks (else-branch), no own subscribe.
-    void service.subscribe('run-ff', 'org-abc', asResponse(resB));
+    void service.subscribe('run-ff', 'org-abc', asResponse(resB), NEVER);
     await flush(); // B passes admit(), registers, arms its heartbeat/idle → fully live
 
     expect(redis.subscribe).toHaveBeenCalledTimes(1); // one SUBSCRIBE (B reused the channel)
@@ -708,7 +711,7 @@ describe('SseFanoutService', () => {
     // No orphan channel: a fresh subscribe issues a brand-new SUBSCRIBE, and the
     // never-subscribed channel was never UNSUBSCRIBE'd.
     redis.subscribe.mockResolvedValueOnce(undefined);
-    void service.subscribe('run-ff', 'org-abc', asResponse(makeRes()));
+    void service.subscribe('run-ff', 'org-abc', asResponse(makeRes()), NEVER);
     await flush();
     expect(redis.subscribe).toHaveBeenCalledTimes(2);
     expect(redis.unsubscribe).not.toHaveBeenCalled();
@@ -718,9 +721,9 @@ describe('SseFanoutService', () => {
   it('SSE-BUG-002(3): a writer that throws during dispatch does not abort delivery to other writers or throw out of the handler', async () => {
     const resA = makeRes();
     const resB = makeRes();
-    void service.subscribe('run-throw', 'org-abc', asResponse(resA));
+    void service.subscribe('run-throw', 'org-abc', asResponse(resA), NEVER);
     await flush();
-    void service.subscribe('run-throw', 'org-abc', asResponse(resB)); // same channel, added after A
+    void service.subscribe('run-throw', 'org-abc', asResponse(resB), NEVER); // same channel, added after A
     await flush();
 
     // A's next write throws synchronously (a pathological socket).
@@ -745,7 +748,7 @@ describe('SseFanoutService', () => {
         }),
     );
     const res = makeRes();
-    const p = service.subscribe('run-late', 'org-abc', asResponse(res));
+    const p = service.subscribe('run-late', 'org-abc', asResponse(res), NEVER);
     await Promise.resolve(); // reach the pending subscribe
 
     res.emit('close'); // client gone → cleanup runs; channel not subscribed yet → no UNSUBSCRIBE here
@@ -758,7 +761,7 @@ describe('SseFanoutService', () => {
 
     expect(redis.unsubscribe).toHaveBeenCalledWith('kf:run:run-late'); // late subscribe undone
     redis.subscribe.mockResolvedValueOnce(undefined);
-    void service.subscribe('run-late', 'org-abc', asResponse(makeRes()));
+    void service.subscribe('run-late', 'org-abc', asResponse(makeRes()), NEVER);
     await flush();
     expect(redis.subscribe).toHaveBeenCalledTimes(2); // map is clean → fresh SUBSCRIBE
   });
@@ -780,11 +783,11 @@ describe('SseFanoutService', () => {
     const resB = makeRes();
 
     // A becomes the first writer and suspends at `await subscriber.subscribe`.
-    const pA = service.subscribe('run-pig', 'org-abc', asResponse(resA));
+    const pA = service.subscribe('run-pig', 'org-abc', asResponse(resA), NEVER);
     await Promise.resolve(); // reach the pending subscribe
 
     // B piggybacks onto A's pending subscribe (else-branch, no own subscribe).
-    void service.subscribe('run-pig', 'org-abc', asResponse(resB));
+    void service.subscribe('run-pig', 'org-abc', asResponse(resB), NEVER);
     await flush();
     expect(redis.subscribe).toHaveBeenCalledTimes(1);
 
@@ -839,7 +842,7 @@ describe('SseFanoutService', () => {
 
     // A is the sole, fully-live viewer of the run.
     const resA = makeRes();
-    await svc.subscribe('run-reclaim', 'org-abc', asResponse(resA));
+    await svc.subscribe('run-reclaim', 'org-abc', asResponse(resA), NEVER);
     await flush();
     expect(sub.subscribe).toHaveBeenCalledTimes(1);
     expect(sub.isSubscribed(channel)).toBe(true);
@@ -854,7 +857,7 @@ describe('SseFanoutService', () => {
     // C arrives INSIDE that window. The map entry is already gone, so C is elected a
     // fresh first-writer: it issues its own SUBSCRIBE and goes fully live.
     const resC = makeRes();
-    void svc.subscribe('run-reclaim', 'org-abc', asResponse(resC));
+    void svc.subscribe('run-reclaim', 'org-abc', asResponse(resC), NEVER);
     await flush();
     expect(sub.subscribe).toHaveBeenCalledTimes(2);
     expect(resC.end).not.toHaveBeenCalled();
@@ -898,7 +901,7 @@ describe('SseFanoutService', () => {
       const { service: svc, subscriber: sub } = await buildService({ slots: pendingSlots });
 
       const res = makeRes();
-      const p = svc.subscribe('run-disc', 'org-abc', asResponse(res));
+      const p = svc.subscribe('run-disc', 'org-abc', asResponse(res), NEVER);
       await Promise.resolve(); // reach the pending admit() await
 
       // Client disconnects while admit() is still in flight.
@@ -920,7 +923,7 @@ describe('SseFanoutService', () => {
   // ── SSE-PERF-006: release is independent of the UNSUBSCRIBE result ───────────
   it('releases the slot even when UNSUBSCRIBE rejects during cleanup (SSE-PERF-006)', async () => {
     const res = makeRes();
-    await service.subscribe('run-unsuberr', 'org-abc', asResponse(res));
+    await service.subscribe('run-unsuberr', 'org-abc', asResponse(res), NEVER);
     await flush();
     const connId = connIdFromCall(slots);
 
@@ -938,7 +941,7 @@ describe('SseFanoutService', () => {
     const failOpenSlots = makeSlots({ admit: jest.fn().mockResolvedValue({ admitted: true, count: -1 }) });
     const { service: svc, slots: s2 } = await buildService({ slots: failOpenSlots });
     const res = makeRes();
-    await svc.subscribe('run-fo', 'org-fo', asResponse(res));
+    await svc.subscribe('run-fo', 'org-fo', asResponse(res), NEVER);
     await flush();
     const connId = connIdFromCall(s2);
 
@@ -956,7 +959,7 @@ describe('SseFanoutService', () => {
   describe('per-writer payload-runId guard (SSE-TEST-007)', () => {
     it('drops a frame published on the correct channel whose payload runId does not match', async () => {
       const res = makeRes();
-      void service.subscribe('run-guard', 'org-abc', asResponse(res));
+      void service.subscribe('run-guard', 'org-abc', asResponse(res), NEVER);
       await flush();
 
       // Correct channel, but the payload carries a DIFFERENT runId.
@@ -969,7 +972,7 @@ describe('SseFanoutService', () => {
 
     it('drops a runId-less payload on the correct channel (documents the silent-drop contract)', async () => {
       const res = makeRes();
-      void service.subscribe('run-guard2', 'org-abc', asResponse(res));
+      void service.subscribe('run-guard2', 'org-abc', asResponse(res), NEVER);
       await flush();
 
       // Correct channel, but no runId field at all → dispatcher maps to '' → guard drops it.
@@ -982,7 +985,7 @@ describe('SseFanoutService', () => {
 
     it('delivers a frame whose payload runId matches the subscribed runId (guard passes)', async () => {
       const res = makeRes();
-      void service.subscribe('run-guard3', 'org-abc', asResponse(res));
+      void service.subscribe('run-guard3', 'org-abc', asResponse(res), NEVER);
       await flush();
 
       redis.emit('message', runEventsChannel('run-guard3'), JSON.stringify({ type: 'vertex-started', runId: 'run-guard3' }));
@@ -1027,9 +1030,9 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
       const resA = makeRes(); // first-writer, suspends on the hung SUBSCRIBE
       const resB = makeRes(); // piggybacks onto that pending SUBSCRIBE
 
-      void service.subscribe('run-hang-ff', 'org-abc', asResponse(resA));
+      void service.subscribe('run-hang-ff', 'org-abc', asResponse(resA), NEVER);
       await Promise.resolve();
-      void service.subscribe('run-hang-ff', 'org-abc', asResponse(resB));
+      void service.subscribe('run-hang-ff', 'org-abc', asResponse(resB), NEVER);
       await flush();
       expect(subscriber.subscribe).toHaveBeenCalledTimes(1); // B reused the channel
       expect(resB.end).not.toHaveBeenCalled(); // B looks healthy — heartbeating, event-dead
@@ -1058,7 +1061,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
 
       // The channel is left clean, so the reconnecting clients re-elect a fresh first-writer.
       subscriber.subscribe.mockResolvedValueOnce(undefined);
-      void service.subscribe('run-hang-ff', 'org-abc', asResponse(makeRes()));
+      void service.subscribe('run-hang-ff', 'org-abc', asResponse(makeRes()), NEVER);
       await flush(10);
       expect(subscriber.subscribe).toHaveBeenCalledTimes(2);
     });
@@ -1069,7 +1072,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
       const { service, subscriber, slots } = await buildService();
 
       const res = makeRes();
-      await service.subscribe('run-fast', 'org-abc', asResponse(res));
+      await service.subscribe('run-fast', 'org-abc', asResponse(res), NEVER);
       await flush(10);
 
       // Well past the subscribe deadline — the timer must have been cleared on success,
@@ -1110,7 +1113,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
       );
 
       const resA = makeRes(); // first-writer, suspends on the pending SUBSCRIBE
-      void service.subscribe('run-dl-lr', 'org-abc', asResponse(resA));
+      void service.subscribe('run-dl-lr', 'org-abc', asResponse(resA), NEVER);
       await Promise.resolve(); // reach the pending subscribe
       expect(subscriber.subscribe).toHaveBeenCalledTimes(1);
 
@@ -1145,7 +1148,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
       // idempotent SUBSCRIBE — re-adopting the channel. Exactly one live SUBSCRIBE
       // afterward, and run events fan out to it.
       const resC = makeRes();
-      await service.subscribe('run-dl-lr', 'org-abc', asResponse(resC));
+      await service.subscribe('run-dl-lr', 'org-abc', asResponse(resC), NEVER);
       await flush(10);
       expect(subscriber.subscribe).toHaveBeenCalledTimes(2); // C re-elected first-writer → its own SUBSCRIBE
       expect(subscriber.isSubscribed(channel)).toBe(true); // exactly one live subscription
@@ -1179,7 +1182,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
         }),
     );
     const res = makeRes();
-    void service.subscribe('run-hang', 'org-abc', asResponse(res));
+    void service.subscribe('run-hang', 'org-abc', asResponse(res), NEVER);
     await Promise.resolve(); // reach the pending subscribe
 
     jest.advanceTimersByTime(599000);
@@ -1196,7 +1199,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     process.env.SSE_IDLE_TIMEOUT_MS = '600000';
     const { service, subscriber, slots } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-wedge', 'org-abc', asResponse(res));
+    await service.subscribe('run-wedge', 'org-abc', asResponse(res), NEVER);
     await flush();
     const connId = connIdFromCall(slots);
     subscriber.unsubscribe.mockImplementationOnce(
@@ -1219,7 +1222,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     process.env.SSE_IDLE_TIMEOUT_MS = '600000'; // 10 min
     const { service, subscriber, slots } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-cap', 'org-abc', asResponse(res));
+    await service.subscribe('run-cap', 'org-abc', asResponse(res), NEVER);
     const connId = connIdFromCall(slots);
 
     // Keep the stream "active": a run event every 5 min resets the idle timer, so
@@ -1237,11 +1240,24 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     expect(subscriber.unsubscribe).toHaveBeenCalledWith('kf:run:run-cap');
   });
 
+  it('closes a stream when the token it was opened with expires, before the session cap (sse-gateway-001-01)', async () => {
+    process.env.SSE_MAX_SESSION_MS = '900000';
+    const { service } = await buildService();
+    const res = makeRes();
+    await service.subscribe('run-exp', 'org-abc', asResponse(res), Date.now() + 60_000);
+
+    jest.advanceTimersByTime(59_000);
+    expect(res.end).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1_000);
+    await flush();
+    expect(res.end).toHaveBeenCalled();
+  });
+
   it('writes a periodic SSE comment heartbeat frame and touches the slot accounting on the heartbeat interval', async () => {
     process.env.SSE_HEARTBEAT_MS = '15000';
     const { service, slots } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-hb', 'org-abc', asResponse(res));
+    await service.subscribe('run-hb', 'org-abc', asResponse(res), NEVER);
     const connId = connIdFromCall(slots);
 
     // No heartbeat written before the interval elapses.
@@ -1264,7 +1280,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     const clearIntervalSpy = jest.spyOn(global, 'clearInterval');
     const { service } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-hb2', 'org-abc', asResponse(res));
+    await service.subscribe('run-hb2', 'org-abc', asResponse(res), NEVER);
 
     res.emit('close'); // client disconnects → cleanup
     await flush(); // drain async cleanup
@@ -1281,7 +1297,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     process.env.SSE_IDLE_TIMEOUT_MS = '600000'; // 10 min
     const { service, subscriber, slots } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-idle', 'org-abc', asResponse(res));
+    await service.subscribe('run-idle', 'org-abc', asResponse(res), NEVER);
     const connId = connIdFromCall(slots);
 
     jest.advanceTimersByTime(600000);
@@ -1296,7 +1312,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     process.env.SSE_IDLE_TIMEOUT_MS = '600000';
     const { service, subscriber } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-active', 'org-abc', asResponse(res));
+    await service.subscribe('run-active', 'org-abc', asResponse(res), NEVER);
 
     // Just before the deadline, a run event arrives → resets the idle timer.
     jest.advanceTimersByTime(599000);
@@ -1317,7 +1333,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
     const clearTimeoutSpy = jest.spyOn(global, 'clearTimeout');
     const { service } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-ct', 'org-abc', asResponse(res));
+    await service.subscribe('run-ct', 'org-abc', asResponse(res), NEVER);
 
     res.emit('close');
     await flush(); // drain async cleanup
@@ -1330,7 +1346,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
       process.env.SSE_IDLE_TIMEOUT_MS = '600000';
       const { service, subscriber } = await buildService();
       const res = makeRes();
-      await service.subscribe('run-bp', 'org-abc', asResponse(res));
+      await service.subscribe('run-bp', 'org-abc', asResponse(res), NEVER);
 
       // First event backs up the write.
       res._queueWriteReturn(false);
@@ -1355,7 +1371,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
       process.env.SSE_IDLE_TIMEOUT_MS = '600000';
       const { service, subscriber } = await buildService();
       const res = makeRes();
-      await service.subscribe('run-drain', 'org-abc', asResponse(res));
+      await service.subscribe('run-drain', 'org-abc', asResponse(res), NEVER);
 
       res._queueWriteReturn(false);
       subscriber.emit('message', 'kf:run:run-drain', JSON.stringify({ type: 'vertex-started', runId: 'run-drain', n: 1 }));
@@ -1381,7 +1397,7 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
       process.env.SSE_HEARTBEAT_MS = '15000';
       const { service } = await buildService();
       const res = makeRes();
-      await service.subscribe('run-hb-bp', 'org-abc', asResponse(res));
+      await service.subscribe('run-hb-bp', 'org-abc', asResponse(res), NEVER);
 
       res._queueWriteReturn(false); // heartbeat tick itself backs up
       jest.advanceTimersByTime(15000);
@@ -1405,8 +1421,8 @@ describe('SseFanoutService gateway-degraded / gateway-recovered broadcast (RES-S
     const { service, subscriber } = await buildService();
     const resA = makeRes();
     const resB = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(resA));
-    await service.subscribe('run-b', 'org-b', asResponse(resB)); // wholly different channel
+    await service.subscribe('run-a', 'org-a', asResponse(resA), NEVER);
+    await service.subscribe('run-b', 'org-b', asResponse(resB), NEVER); // wholly different channel
     await flush();
 
     subscriber.emit('reconnecting');
@@ -1419,7 +1435,7 @@ describe('SseFanoutService gateway-degraded / gateway-recovered broadcast (RES-S
   it('does NOT re-broadcast gateway-degraded on repeated reconnecting events within the same outage episode (sampled once)', async () => {
     const { service, subscriber } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await service.subscribe('run-a', 'org-a', asResponse(res), NEVER);
     await flush();
 
     subscriber.emit('reconnecting');
@@ -1433,7 +1449,7 @@ describe('SseFanoutService gateway-degraded / gateway-recovered broadcast (RES-S
   it('broadcasts gateway-recovered when the subscriber re-enters ready AFTER a degraded episode', async () => {
     const { service, subscriber } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await service.subscribe('run-a', 'org-a', asResponse(res), NEVER);
     await flush();
 
     subscriber.emit('reconnecting');
@@ -1446,7 +1462,7 @@ describe('SseFanoutService gateway-degraded / gateway-recovered broadcast (RES-S
   it('does NOT broadcast gateway-recovered on the initial connect (ready with no prior degraded episode)', async () => {
     const { service, subscriber } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await service.subscribe('run-a', 'org-a', asResponse(res), NEVER);
     await flush();
 
     subscriber.emit('ready'); // e.g. a benign re-ready with no preceding reconnecting
@@ -1458,7 +1474,7 @@ describe('SseFanoutService gateway-degraded / gateway-recovered broadcast (RES-S
   it('a second outage episode broadcasts degraded/recovered again (the flag resets on recovery)', async () => {
     const { service, subscriber } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await service.subscribe('run-a', 'org-a', asResponse(res), NEVER);
     await flush();
 
     subscriber.emit('reconnecting');
@@ -1475,7 +1491,7 @@ describe('SseFanoutService gateway-degraded / gateway-recovered broadcast (RES-S
   it('the broadcast frame is well-formed SSE: event: <type>\\ndata: <json>\\n\\n', async () => {
     const { service, subscriber } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await service.subscribe('run-a', 'org-a', asResponse(res), NEVER);
     await flush();
 
     subscriber.emit('reconnecting');
@@ -1493,8 +1509,8 @@ describe('SseFanoutService gateway-degraded / gateway-recovered broadcast (RES-S
     const { service, subscriber } = await buildService();
     const resA = makeRes();
     const resB = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(resA));
-    await service.subscribe('run-b', 'org-b', asResponse(resB));
+    await service.subscribe('run-a', 'org-a', asResponse(resA), NEVER);
+    await service.subscribe('run-b', 'org-b', asResponse(resB), NEVER);
     await flush();
 
     resA.write.mockImplementationOnce(() => {
@@ -1510,7 +1526,7 @@ describe('SseFanoutService gateway-degraded / gateway-recovered broadcast (RES-S
   it('a disconnected connection receives no further broadcast frames (removed from the tracked set)', async () => {
     const { service, subscriber } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await service.subscribe('run-a', 'org-a', asResponse(res), NEVER);
     await flush();
 
     res.emit('close');
@@ -1536,7 +1552,7 @@ describe('SseFanoutService SIGTERM drain (RES-SSE-4a)', () => {
     await flush();
 
     const res = makeRes();
-    await service.subscribe('run-late', 'org-abc', asResponse(res));
+    await service.subscribe('run-late', 'org-abc', asResponse(res), NEVER);
 
     expect(res.statusCode).toBe(503);
     expect(res.setHeader).toHaveBeenCalledWith('Retry-After', expect.any(String) as string);
@@ -1548,8 +1564,8 @@ describe('SseFanoutService SIGTERM drain (RES-SSE-4a)', () => {
     const { service } = await buildService();
     const resA = makeRes();
     const resB = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(resA));
-    await service.subscribe('run-b', 'org-b', asResponse(resB));
+    await service.subscribe('run-a', 'org-a', asResponse(resA), NEVER);
+    await service.subscribe('run-b', 'org-b', asResponse(resB), NEVER);
     await flush();
 
     void service.beforeApplicationShutdown('SIGTERM');
@@ -1562,7 +1578,7 @@ describe('SseFanoutService SIGTERM drain (RES-SSE-4a)', () => {
   it('does NOT reject existing (already-admitted) streams — only NEW subscribe() calls', async () => {
     const { service } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await service.subscribe('run-a', 'org-a', asResponse(res), NEVER);
     await flush();
 
     void service.beforeApplicationShutdown('SIGTERM');
@@ -1577,7 +1593,7 @@ describe('SseFanoutService SIGTERM drain (RES-SSE-4a)', () => {
     process.env.SHUTDOWN_DRAIN_MS = '4000';
     const { service } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await service.subscribe('run-a', 'org-a', asResponse(res), NEVER);
     await flush();
 
     const shutdownPromise = service.beforeApplicationShutdown('SIGTERM');
@@ -1599,7 +1615,7 @@ describe('SseFanoutService SIGTERM drain (RES-SSE-4a)', () => {
     process.env.SHUTDOWN_DRAIN_MS = '4000';
     const { service } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-stuck', 'org-abc', asResponse(res));
+    await service.subscribe('run-stuck', 'org-abc', asResponse(res), NEVER);
     await flush();
 
     let resolved = false;
@@ -1622,7 +1638,7 @@ describe('SseFanoutService SIGTERM drain (RES-SSE-4a)', () => {
     process.env.SHUTDOWN_DRAIN_MS = '500';
     const { service } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-stuck2', 'org-abc', asResponse(res));
+    await service.subscribe('run-stuck2', 'org-abc', asResponse(res), NEVER);
     await flush();
 
     let resolved = false;
@@ -1653,13 +1669,13 @@ describe('SseFanoutService process-wide soft connection ceiling (RES-SSE-4b)', (
     process.env.MAX_TOTAL_CONNECTIONS = '1';
     const { service, slots } = await buildService();
     const res1 = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res1));
+    await service.subscribe('run-a', 'org-a', asResponse(res1), NEVER);
     await flush();
     expect(res1.statusCode).toBe(200);
 
     slots.admit.mockClear();
     const res2 = makeRes();
-    await service.subscribe('run-b', 'org-b', asResponse(res2));
+    await service.subscribe('run-b', 'org-b', asResponse(res2), NEVER);
 
     expect(res2.statusCode).toBe(429);
     expect(res2.setHeader).toHaveBeenCalledWith('Retry-After', expect.any(String) as string);
@@ -1671,7 +1687,7 @@ describe('SseFanoutService process-wide soft connection ceiling (RES-SSE-4b)', (
     process.env.MAX_TOTAL_CONNECTIONS = '5';
     const { service } = await buildService();
     const res = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await service.subscribe('run-a', 'org-a', asResponse(res), NEVER);
     await flush();
     expect(res.statusCode).toBe(200);
   });
@@ -1680,14 +1696,14 @@ describe('SseFanoutService process-wide soft connection ceiling (RES-SSE-4b)', (
     process.env.MAX_TOTAL_CONNECTIONS = '1';
     const { service } = await buildService();
     const res1 = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res1));
+    await service.subscribe('run-a', 'org-a', asResponse(res1), NEVER);
     await flush();
 
     res1.emit('close');
     await flush();
 
     const res2 = makeRes();
-    await service.subscribe('run-b', 'org-b', asResponse(res2));
+    await service.subscribe('run-b', 'org-b', asResponse(res2), NEVER);
     await flush();
     expect(res2.statusCode).toBe(200);
   });
@@ -1699,7 +1715,7 @@ describe('SseFanoutService process-wide soft connection ceiling (RES-SSE-4b)', (
     await flush();
 
     const res = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res));
+    await service.subscribe('run-a', 'org-a', asResponse(res), NEVER);
     expect(res.statusCode).toBe(503);
   });
 
@@ -1708,15 +1724,15 @@ describe('SseFanoutService process-wide soft connection ceiling (RES-SSE-4b)', (
     const { service } = await buildService();
     const res1 = makeRes();
     const res2 = makeRes();
-    await service.subscribe('run-a', 'org-a', asResponse(res1));
+    await service.subscribe('run-a', 'org-a', asResponse(res1), NEVER);
     await flush();
-    await service.subscribe('run-b', 'org-b', asResponse(res2));
+    await service.subscribe('run-b', 'org-b', asResponse(res2), NEVER);
     await flush();
     expect(res1.statusCode).toBe(200);
     expect(res2.statusCode).toBe(200);
 
     const res3 = makeRes();
-    await service.subscribe('run-c', 'org-c', asResponse(res3));
+    await service.subscribe('run-c', 'org-c', asResponse(res3), NEVER);
     expect(res3.statusCode).toBe(429);
   });
 });

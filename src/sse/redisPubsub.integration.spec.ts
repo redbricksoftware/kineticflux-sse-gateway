@@ -79,7 +79,7 @@ describeIfRedis('SseFanoutService ⇄ real Redis pub/sub (SSE-TEST-008)', () => 
     const orgId = `org-${randomUUID()}`;
     const res = makeRes();
 
-    await service.subscribe(runId, orgId, res as unknown as Response);
+    await service.subscribe(runId, orgId, res as unknown as Response, Infinity);
     await delay(100); // let SUBSCRIBE register on the server
 
     await publisher.publish(runEventsChannel(runId), JSON.stringify({ type: 'vertex-started', runId }));
