@@ -588,7 +588,11 @@ export class RunOwnershipService {
     const path = `/internal/runs/${encodeURIComponent(flowRunId)}/owner`;
     // Build off the already-parsed (known-valid) origin so it cannot throw uncaught.
     const url = new URL(path, parsed).toString();
-    const headers = this.buildHmacHeaders(token, 'GET', path, requestId);
+    // Signed for each attempt: svc may have got the first one, and answers a nonce that it
+    // has seen with 409 (sse-gateway-003-01).
+    // OWN-3: the caller's requestId for correlation, or a fresh one.
+    const correlationId = requestId ?? randomUUID();
+    const attempt = (): Promise<Response> => this.attemptFetch(url, this.buildHmacHeaders(token, 'GET', path, correlationId));
 
     // RES-SSE-2: exactly one bounded retry, and ONLY for a network-error/timeout
     // failure of the fetch call itself (connection refused, DNS failure,
@@ -596,12 +600,12 @@ export class RunOwnershipService {
     // answering — that is not retried here.
     let resp: Response;
     try {
-      resp = await this.attemptFetch(url, headers);
+      resp = await attempt();
     } catch (err) {
       this.logger.warn('Run-ownership check failed (fetch/timeout error); retrying once', { err });
       await this.delay(this.retryDelayMs);
       try {
-        resp = await this.attemptFetch(url, headers);
+        resp = await attempt();
       } catch (retryErr) {
         // Keep the logged surface minimal: never attach the token or full URL
         // to the error. NOTE: `err` is an Error instance, which KFLogger's
@@ -708,7 +712,7 @@ export class RunOwnershipService {
    * sha256(''); a fresh nonce is minted per request. (RE-1 cutover 2026-06-04 —
    * svc verifies v2 only.)
    */
-  private buildHmacHeaders(token: string, method: string, path: string, requestId?: string): Record<string, string> {
+  private buildHmacHeaders(token: string, method: string, path: string, requestId: string): Record<string, string> {
     const ts = String(Math.floor(Date.now() / 1000));
     const nonce = randomBytes(16).toString('hex');
     const bodyHash = createHash('sha256').update('').digest('hex');
@@ -721,8 +725,7 @@ export class RunOwnershipService {
       'X-Internal-Nonce': nonce,
       'X-Internal-Sig-Version': '2',
       'X-Internal-Signature': sig,
-      // OWN-3: use caller-supplied requestId for correlation, or mint a fresh one.
-      'X-Request-Id': requestId ?? randomUUID(),
+      'X-Request-Id': requestId,
     };
   }
 }

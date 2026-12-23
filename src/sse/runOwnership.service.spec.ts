@@ -278,6 +278,11 @@ describe('RunOwnershipService', () => {
 
     await expect(s.getRunOrg(RUN)).resolves.toBe(ORG);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    // svc may have got the first one, and refuses a nonce it has seen (sse-gateway-003-01).
+    const [first, second] = fetchMock.mock.calls.map(([, init]) => init.headers);
+    expect(second['X-Internal-Nonce']).not.toBe(first['X-Internal-Nonce']);
+    expect(second['X-Internal-Signature']).not.toBe(first['X-Internal-Signature']);
+    expect(second['X-Request-Id']).toBe(first['X-Request-Id']);
 
     delete process.env.SVC_RUN_OWNER_RETRY_DELAY_MS;
   });
