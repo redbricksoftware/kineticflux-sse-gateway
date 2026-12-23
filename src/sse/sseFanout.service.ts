@@ -51,6 +51,14 @@ interface ConnEntry {
   fail: () => void;
 }
 
+/**
+ * How far a client may be behind before it is cut off. Several frames as large as a tool
+ * result fit in, and all clients together cannot fill the memory with it.
+ */
+const MAX_BACKLOG_BYTES = 1024 * 1024;
+/** How long an ended response may take to hand over what is left of it. */
+const FLUSH_TIMEOUT_MS = 30_000;
+
 @Injectable()
 export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown {
   // NOTE: this service does NOT hold its own SSE_PER_ORG_LIMIT copy. The per-org
@@ -448,8 +456,7 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
     let idleTimer: ReturnType<typeof setTimeout> | undefined; // SSE-6: declared up front
     // SSE-PERF-002: true while res.write() has reported backpressure (its
     // internal buffer is full) and we're waiting for 'drain'. While backed up
-    // we stop enqueuing more frames (the unbounded-growth failure mode) AND
-    // stop resetting the idle timer, so a stalled-but-chatty connection is
+    // we stop resetting the idle timer, so a stalled-but-chatty connection is
     // still reachable by the reaper instead of being kept alive forever by
     // events it can never actually flush to the client.
     let backedUp = false;
@@ -479,19 +486,20 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
       }, this.idleTimeoutMs);
     };
 
-    // SSE-PERF-002: write with backpressure awareness. Checks the boolean
-    // return of res.write(); when the socket's internal buffer is full we
-    // stop enqueuing further frames (queuing more into a buffer the client
-    // isn't draining is exactly the unbounded-memory-growth failure mode)
-    // until 'drain' confirms the client caught up. Frames dropped while
-    // backed up are not queued or replayed — the web client already
-    // reconciles state via a run-status refetch on stream close/error (see
-    // the writer's Last-Event-ID/resume comment below), so dropping here
-    // does not introduce a new correctness gap, only the existing one.
+    // SSE-PERF-002: `res.write()` returning false is no reason to leave a frame out: one
+    // large frame does that on a healthy connection, and the client would never learn what
+    // it missed (sse-gateway-004-04). Node keeps the frames. A client that falls too far
+    // behind is cut off instead: it comes back, and asks for what it missed.
     const attemptWrite = (chunk: string): void => {
-      if (res.writableEnded || backedUp) return;
+      if (cleaned || res.writableEnded) return;
+      if (res.writableLength > MAX_BACKLOG_BYTES) {
+        this.logger.warn('SSE client is too far behind; closing its stream', { channel, backlogBytes: res.writableLength });
+        res.destroy();
+        void cleanup();
+        return;
+      }
       const ok = res.write(chunk);
-      if (!ok) {
+      if (!ok && !backedUp) {
         backedUp = true;
         res.once('drain', () => {
           backedUp = false;
@@ -546,7 +554,9 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
       // SUBSCRIBER, so a wedged/closing subscriber must not pin the socket or leak
       // the slot (SSE-BUG-002 part 1). res.end() re-enters this handler via 'close';
       // the `cleaned` guard above makes that a no-op.
-      if (!res.writableEnded) res.end();
+      if (!res.writableEnded && !res.destroyed) res.end();
+      // A client that takes nothing any more would keep the rest in memory for good.
+      if (res.writableLength > 0) setTimeout(() => res.destroy(), FLUSH_TIMEOUT_MS).unref();
       // SSE-PERF-006: the UNSUBSCRIBE and the per-org slot release are INDEPENDENT
       // resources and must not share a try — if unsubscribe rejects (subscriber
       // connection closing/reconnecting), the release must still run, or the org's
@@ -598,37 +608,15 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
       try {
         await this.subscribeWithDeadline(channel);
       } catch (err) {
-        // SSE-BUG-001 / SSE-SEC-003: guard the two ways this rollback could
-        // double-release the slot: (a) the client may have already
-        // disconnected while this subscribe was pending, in which case
-        // cleanup() (the close/error handlers registered above, before this
-        // await) already ran and already released it — skip this rollback
-        // entirely; (b) otherwise, set `cleaned = true` BEFORE releasing so
-        // the res.end() below — which fires the Response's 'close' event on a
-        // real (non-mocked) ServerResponse — sees `cleaned === true` in the
-        // close handler and no-ops instead of running the rollback logic a
-        // second time.
-        if (cleaned) return;
-        cleaned = true;
         this.logger.error('SSE subscribe failed', { channel, err, timedOut: err instanceof SubscribeTimeoutError });
-        // Remove OUR entry, snapshot any writers that piggybacked during the
-        // pending subscribe, then delete the channel from the registry NOW
-        // (before the release await) so no late joiner attaches to a set whose
-        // Redis SUBSCRIBE just failed.
-        set.delete(entry);
-        this.allConnections.delete(entry); // RES-SSE-3/RES-SSE-4: bypasses cleanup() on this path
-        const orphaned = [...set];
-        this.channels.delete(channel);
-        // Roll back OUR slot; `cleaned` is already true so the res.end() 'close'
-        // below no-ops.
-        await this.releaseSlot(orgId, connId);
-        if (!res.writableEnded) res.end();
-        // SSE-BUG-001: fail-fast every piggybacked writer so its EventSource
-        // reconnects and re-elects a fresh first-writer/SUBSCRIBE. Each fail()
-        // runs that connection's own idempotent cleanup(); the channel is
-        // already removed from the map, so those cleanups skip the
-        // (never-succeeded) UNSUBSCRIBE and only release + end.
-        for (const e of orphaned) e.fail();
+        // SSE-BUG-001: end every stream on the channel, so that its client comes back and
+        // the first of them issues a new SUBSCRIBE. Also when the viewer that issued this
+        // one is gone (sse-gateway-004-02). The channel leaves the registry first, so that
+        // nobody joins it; unless it left with its last viewer, and somebody else has
+        // subscribed to it since. Each fail() runs that connection's own idempotent
+        // cleanup(), which has no UNSUBSCRIBE to do.
+        if (this.channels.get(channel) === set) this.channels.delete(channel);
+        for (const e of [...set]) e.fail();
         return;
       }
       // SSE-BUG-002(1): subscribe SUCCEEDED. Decide on whether ANY writer is still
@@ -678,7 +666,7 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
     // OrgSlotAccountingService (SSE-PERF-001) — a live connection never goes
     // stale; only a crashed/partitioned one stops refreshing and ages out.
     hb.timer = setInterval(() => {
-      attemptWrite(': heartbeat\n\n');
+      if (!backedUp) attemptWrite(': heartbeat\n\n');
       void this.slots.touch(orgId, connId);
     }, this.heartbeatMs);
     resetIdleTimer();

@@ -18,6 +18,9 @@ interface MockRes {
   flushHeaders: jest.Mock;
   write: jest.Mock;
   end: jest.Mock;
+  /** Bytes that the client has not taken yet. */
+  writableLength: number;
+  destroy: jest.Mock;
   on: (event: string, cb: (...args: unknown[]) => void) => EventEmitter;
   once: (event: string, cb: (...args: unknown[]) => void) => EventEmitter;
   emit: (event: string, ...args: unknown[]) => boolean;
@@ -51,6 +54,11 @@ function makeRes(): MockRes {
       // end() — the double-decrement regression this mock previously masked
       // (sseFanout.service.spec.ts's old `.end` never emitted 'close') only
       // surfaces once this mock behaves the same way.
+      emitter.emit('close');
+    }),
+    writableLength: 0,
+    destroy: jest.fn(() => {
+      obj.destroyed = true;
       emitter.emit('close');
     }),
     on: (event: string, cb: (...args: unknown[]) => void) => emitter.on(event, cb),
@@ -718,6 +726,48 @@ describe('SseFanoutService', () => {
   });
 
   // ── SSE-BUG-002(3): a throwing writer must not abort fan-out for the rest ─────
+  it('fail-fasts a co-viewer too when the first viewer left before its SUBSCRIBE failed (sse-gateway-004-02)', async () => {
+    let rejectSubscribe!: (e: Error) => void;
+    redis.subscribe.mockImplementationOnce(() => new Promise<void>((_res, rej) => (rejectSubscribe = rej)));
+    const [resA, resB] = [makeRes(), makeRes()];
+    const pA = service.subscribe('run-left', 'org-abc', asResponse(resA), NEVER);
+    await Promise.resolve();
+    void service.subscribe('run-left', 'org-abc', asResponse(resB), NEVER);
+    await flush();
+    resA.emit('close');
+    await flush();
+
+    rejectSubscribe(new Error('redis down'));
+    await pA;
+    await flush();
+
+    expect(resB.end).toHaveBeenCalled();
+    expect(slots.release).toHaveBeenCalledTimes(2);
+    // Whoever comes next subscribes anew.
+    void service.subscribe('run-left', 'org-abc', asResponse(makeRes()), NEVER);
+    await flush();
+    expect(redis.subscribe).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves the channel of later viewers alone when an old SUBSCRIBE fails that nobody waits for (sse-gateway-004-02)', async () => {
+    let rejectSubscribe!: (e: Error) => void;
+    redis.subscribe.mockImplementationOnce(() => new Promise<void>((_res, rej) => (rejectSubscribe = rej)));
+    const [resA, resB] = [makeRes(), makeRes()];
+    const pA = service.subscribe('run-again', 'org-abc', asResponse(resA), NEVER);
+    await Promise.resolve();
+    resA.emit('close');
+    await flush();
+    await service.subscribe('run-again', 'org-abc', asResponse(resB), NEVER);
+
+    rejectSubscribe(new Error('redis down'));
+    await pA;
+    await flush();
+
+    expect(resB.end).not.toHaveBeenCalled();
+    redis.emit('message', 'kf:run:run-again', JSON.stringify({ type: 'vertex-started', runId: 'run-again' }));
+    expect(resB._written.some((f) => f.includes('vertex-started'))).toBe(true);
+  });
+
   it('SSE-BUG-002(3): a writer that throws during dispatch does not abort delivery to other writers or throw out of the handler', async () => {
     const resA = makeRes();
     const resB = makeRes();
@@ -1342,29 +1392,63 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
 
   // ── SSE-PERF-002: backpressure ───────────────────────────────────────────────
   describe('backpressure (SSE-PERF-002)', () => {
-    it('stops enqueuing frames once res.write() reports backpressure, and does not reset the idle timer while backed up', async () => {
+    const emit = (subscriber: MockRedis, n: number, type = 'vertex-started'): void => void subscriber.emit('message', 'kf:run:run-bp', JSON.stringify({ type, runId: 'run-bp', n }));
+
+    it('sends every event although the buffer is full, but does not take that for activity (sse-gateway-004-04)', async () => {
       process.env.SSE_IDLE_TIMEOUT_MS = '600000';
       const { service, subscriber } = await buildService();
       const res = makeRes();
       await service.subscribe('run-bp', 'org-abc', asResponse(res), NEVER);
 
-      // First event backs up the write.
+      // One large frame is enough for this, on a healthy connection too.
       res._queueWriteReturn(false);
-      subscriber.emit('message', 'kf:run:run-bp', JSON.stringify({ type: 'vertex-started', runId: 'run-bp', n: 1 }));
-      await flush();
-      expect(res._written.some((f) => f.includes('"n":1'))).toBe(true); // the backpressure-triggering write itself still happens
+      emit(subscriber, 1);
+      jest.advanceTimersByTime(1000);
+      emit(subscriber, 2);
+      expect(res._written.filter((f) => f.includes('"n":'))).toHaveLength(2);
 
-      // While backed up, subsequent events must NOT be written (dropped, not queued).
-      subscriber.emit('message', 'kf:run:run-bp', JSON.stringify({ type: 'vertex-started', runId: 'run-bp', n: 2 }));
-      await flush();
-      expect(res._written.some((f) => f.includes('"n":2'))).toBe(false);
-
-      // The idle timer must not have been reset by the dropped event either:
-      // advancing to (but not past) the ORIGINAL idle deadline still reaps,
-      // proving resetIdleTimer() was a no-op while backedUp.
-      jest.advanceTimersByTime(600000);
+      // The idle timer was not reset: at the ORIGINAL deadline the connection is reaped.
+      jest.advanceTimersByTime(599000);
       await flush();
       expect(subscriber.unsubscribe).toHaveBeenCalledWith('kf:run:run-bp');
+    });
+
+    it('sends the end of the run although the buffer is full (sse-gateway-004-04)', async () => {
+      const { service, subscriber } = await buildService();
+      const res = makeRes();
+      await service.subscribe('run-bp', 'org-abc', asResponse(res), NEVER);
+      res._queueWriteReturn(false);
+      emit(subscriber, 1);
+      emit(subscriber, 2, RUN_FINISHED_EVENT_TYPE);
+      expect(res._written.at(-1)).toContain(RUN_FINISHED_EVENT_TYPE);
+      expect(res.end).toHaveBeenCalled();
+    });
+
+    it('cuts off a client that is far behind, so that it comes back and asks for what it missed (sse-gateway-004-04)', async () => {
+      const { service, subscriber, slots } = await buildService();
+      const res = makeRes();
+      await service.subscribe('run-bp', 'org-abc', asResponse(res), NEVER);
+      res._queueWriteReturn(false);
+      emit(subscriber, 1);
+      res.writableLength = 1024 * 1024 + 1;
+      emit(subscriber, 2);
+      await flush();
+
+      expect(res._written.some((f) => f.includes('"n":2'))).toBe(false);
+      expect(res.destroy).toHaveBeenCalled();
+      expect(slots.release).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not keep an ended response for ever whose rest the client never takes', async () => {
+      const { service, subscriber } = await buildService();
+      const res = makeRes();
+      await service.subscribe('run-bp', 'org-abc', asResponse(res), NEVER);
+      res.writableLength = 1000;
+      emit(subscriber, 1, RUN_FINISHED_EVENT_TYPE);
+      await flush();
+      expect(res.destroy).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(30_000);
+      expect(res.destroy).toHaveBeenCalled();
     });
 
     it('resumes writes and idle-timer resets after drain fires', async () => {
