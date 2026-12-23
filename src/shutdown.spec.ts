@@ -29,7 +29,11 @@ class FakeRedis {
   }
   subscribe = (): Promise<number> => this.run(() => 1);
   unsubscribe = (): Promise<number> => this.run(() => 0);
-  zrem = (_key: string, id: string): Promise<number> => this.run(() => Number(this.slots.delete(id)));
+  /** Takes a while, as over a network. */
+  zrem = async (_key: string, id: string): Promise<number> => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return this.run(() => Number(this.slots.delete(id)));
+  };
   quit = (): Promise<string> =>
     this.run(() => {
       this.status = 'end';
@@ -99,6 +103,16 @@ describe('shutdown with an open stream (sse-gateway-002-01, sse-gateway-003-02, 
   afterAll(() => {
     delete process.env.JWT_ACCESS_SECRET;
     delete process.env.SHUTDOWN_DRAIN_MS;
+  });
+
+  it('an event of 3 MB and those right after it reach a viewer that reads (sse-gateway-004-04)', async () => {
+    const publish = (event: object): void => subscriber.publish(runEventsChannel(RUN), JSON.stringify({ type: 'log', runId: RUN, ...event }));
+    publish({ message: 'x'.repeat(3 * 1024 * 1024) });
+    publish({ message: 'second' });
+    publish({ message: 'third' });
+    const seen = await readUntil('third');
+    expect(seen.length).toBeGreaterThan(3 * 1024 * 1024);
+    expect(seen).toContain('second');
   });
 
   it('events still arrive while it drains, the slot is given back, and only then is Redis left', async () => {

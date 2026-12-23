@@ -1432,11 +1432,51 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
       emit(subscriber, 1);
       res.writableLength = 1024 * 1024 + 1;
       emit(subscriber, 2);
+      jest.advanceTimersByTime(30_001);
+      emit(subscriber, 3);
       await flush();
 
-      expect(res._written.some((f) => f.includes('"n":2'))).toBe(false);
+      expect(res._written.some((f) => f.includes('"n":3'))).toBe(false);
       expect(res.destroy).toHaveBeenCalled();
       expect(slots.release).toHaveBeenCalledTimes(1);
+    });
+
+    // An event can be larger than the limit, and waits for a moment for a fast client too.
+    it('goes on with a client that catches up after a large event (sse-gateway-004-04)', async () => {
+      const { service, subscriber } = await buildService();
+      const res = makeRes();
+      await service.subscribe('run-bp', 'org-abc', asResponse(res), NEVER);
+      res._queueWriteReturn(false);
+      emit(subscriber, 1);
+      res.writableLength = 5 * 1024 * 1024;
+      emit(subscriber, 2);
+      emit(subscriber, 3);
+      res.writableLength = 0;
+      res.emit('drain');
+      jest.advanceTimersByTime(30_001);
+      res._queueWriteReturn(false);
+      emit(subscriber, 4);
+      res.writableLength = 5 * 1024 * 1024;
+      emit(subscriber, 5);
+      expect(res._written.filter((f) => f.includes('"n":'))).toHaveLength(5);
+      expect(res.destroy).not.toHaveBeenCalled();
+    });
+
+    it('cuts off the client with the most, once too much is waiting for all together', async () => {
+      const { service, subscriber } = await buildService();
+      const viewers = [makeRes(), makeRes(), makeRes()];
+      for (const res of viewers) {
+        await service.subscribe('run-bp', 'org-abc', asResponse(res), NEVER);
+        res._queueWriteReturn(false);
+      }
+      emit(subscriber, 1);
+      [20, 40, 10].forEach((mb, i) => (viewers[i].writableLength = mb * 1024 * 1024));
+      emit(subscriber, 2);
+      expect(viewers.map((res) => res.destroyed)).toEqual([false, true, false]);
+      expect(viewers.map((res) => res._written.some((f) => f.includes('"n":2')))).toEqual([true, false, true]);
+      // What a client has taken, or left with, does not count any more.
+      emit(subscriber, 3);
+      expect(viewers.map((res) => res.destroyed)).toEqual([false, true, false]);
     });
 
     it('does not keep an ended response for ever whose rest the client never takes', async () => {
