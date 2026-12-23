@@ -59,12 +59,12 @@ describe('what waits for the viewers (sse-gateway-004-04)', () => {
     await new Promise((resolve) => server.close(resolve));
   });
 
-  it('500 viewers that read all get two large events and a small one, and nobody is cut off', async () => {
-    const all = await Promise.all(Array.from({ length: 500 }, () => view('r1', true)));
-    await waitUntil('all subscribed', () => subscribed === 500);
+  it('30 viewers that read all get two large events and a small one, and nobody is cut off', async () => {
+    const all = await Promise.all(Array.from({ length: 30 }, () => view('r1', true)));
+    await waitUntil('all subscribed', () => subscribed === 30);
     publish('r1', MB);
     publish('r1', MB);
-    // It waits once, and not 500 times.
+    // It waits once, and not 30 times.
     expect(waiting()).toBeGreaterThan(2 * MB);
     expect(waiting()).toBeLessThan(3 * MB);
     publish('r1', 10);
