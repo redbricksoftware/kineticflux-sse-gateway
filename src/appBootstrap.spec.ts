@@ -24,13 +24,13 @@ describe('configureApp (SSE-TEST-002: helmet + strict CORS allowlist)', () => {
     const app = stub();
     configureApp(app as unknown as INestApplication, { NODE_ENV: 'production', CORS_ALLOWED_ORIGINS: 'https://app.kineticflux.com' });
     expect(app.use).toHaveBeenCalledTimes(1); // helmet middleware
-    expect(app.enableCors).toHaveBeenCalledWith({ origin: ['https://app.kineticflux.com'] });
+    expect(app.enableCors).toHaveBeenCalledWith({ origin: ['https://app.kineticflux.com'], exposedHeaders: ['Retry-After'] });
   });
 
   it('reflects any origin (origin:true) only in development', () => {
     const app = stub();
     configureApp(app as unknown as INestApplication, { NODE_ENV: 'development' });
-    expect(app.enableCors).toHaveBeenCalledWith({ origin: true });
+    expect(app.enableCors).toHaveBeenCalledWith({ origin: true, exposedHeaders: ['Retry-After'] });
   });
 
   // bootvalidati-1-3: a mis-cased/padded dev NODE_ENV takes the SAME dev CORS path
@@ -39,7 +39,7 @@ describe('configureApp (SSE-TEST-002: helmet + strict CORS allowlist)', () => {
   it('reflects any origin (origin:true) for a mis-cased/padded development env too', () => {
     const app = stub();
     configureApp(app as unknown as INestApplication, { NODE_ENV: ' Development ' });
-    expect(app.enableCors).toHaveBeenCalledWith({ origin: true });
+    expect(app.enableCors).toHaveBeenCalledWith({ origin: true, exposedHeaders: ['Retry-After'] });
   });
 
   it('throws (fails boot) when CORS_ALLOWED_ORIGINS is missing outside development', () => {

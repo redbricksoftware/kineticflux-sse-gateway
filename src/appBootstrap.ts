@@ -94,5 +94,7 @@ export function configureApp(app: INestApplication, env: NodeJS.ProcessEnv = pro
   // Strict allowlist in non-dev; no '*' reflection. The gateway authenticates
   // exclusively via the Authorization header and sets no cookies, so credentials
   // are intentionally NOT enabled (sse-gateway-01-F4).
-  app.enableCors({ origin: isDev ? true : origins });
+  // web is on another origin, and a browser hides Retry-After from it unless it is named here:
+  // web would then come back too early. (svc-982-01)
+  app.enableCors({ origin: isDev ? true : origins, exposedHeaders: ['Retry-After'] });
 }
