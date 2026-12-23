@@ -2,10 +2,10 @@ import type { Redis } from 'ioredis';
 import { RedisLifecycle, buildRedisOptions } from './redisClients.provider.js';
 
 /** Typed Redis mock — only the surface RedisLifecycle touches. */
-type RedisMock = Pick<Redis, 'quit'> & { quit: jest.Mock };
+type RedisMock = Pick<Redis, 'quit' | 'disconnect'> & { quit: jest.Mock; disconnect: jest.Mock };
 
 function makeRedisMock(): RedisMock {
-  return { quit: jest.fn().mockResolvedValue('OK') };
+  return { quit: jest.fn().mockResolvedValue('OK'), disconnect: jest.fn() };
 }
 
 describe('buildRedisOptions (SSE-PERF-004: command client must fail fast during a Redis outage)', () => {
@@ -35,12 +35,12 @@ describe('buildRedisOptions (SSE-PERF-004: command client must fail fast during 
 });
 
 describe('RedisLifecycle', () => {
-  it('quits BOTH clients on onModuleDestroy', async () => {
+  it('quits BOTH clients on onApplicationShutdown', async () => {
     const sub = makeRedisMock();
     const cmd = makeRedisMock();
     const lifecycle = new RedisLifecycle(sub as unknown as Redis, cmd as unknown as Redis);
 
-    await lifecycle.onModuleDestroy();
+    await lifecycle.onApplicationShutdown();
 
     expect(sub.quit).toHaveBeenCalledTimes(1);
     expect(cmd.quit).toHaveBeenCalledTimes(1);
@@ -52,8 +52,21 @@ describe('RedisLifecycle', () => {
     const cmd = makeRedisMock();
     const lifecycle = new RedisLifecycle(sub as unknown as Redis, cmd as unknown as Redis);
 
-    await expect(lifecycle.onModuleDestroy()).resolves.toBeUndefined();
+    await expect(lifecycle.onApplicationShutdown()).resolves.toBeUndefined();
     expect(sub.quit).toHaveBeenCalledTimes(1);
     expect(cmd.quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not wait for a client that has no connection to say goodbye on', async () => {
+    jest.useFakeTimers();
+    const sub = makeRedisMock();
+    sub.quit.mockReturnValue(new Promise(() => undefined));
+    const cmd = makeRedisMock();
+
+    const left = new RedisLifecycle(sub as unknown as Redis, cmd as unknown as Redis).onApplicationShutdown();
+    await jest.advanceTimersByTimeAsync(2_000);
+    await expect(left).resolves.toBeUndefined();
+    expect(sub.disconnect).toHaveBeenCalled();
+    jest.useRealTimers();
   });
 });

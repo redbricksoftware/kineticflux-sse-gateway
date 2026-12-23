@@ -1,4 +1,4 @@
-import { type Provider, type OnModuleDestroy } from '@nestjs/common';
+import { type Provider, type OnApplicationShutdown } from '@nestjs/common';
 import { Redis, type RedisOptions } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
 import { parseNumericEnv } from '../bootValidation.js';
@@ -64,13 +64,30 @@ export const redisProviders: Provider[] = [
   { provide: COMMAND_REDIS, inject: [KFLogger], useFactory: (l: KFLogger) => makeClient('command', l) },
 ];
 
-export class RedisLifecycle implements OnModuleDestroy {
+/** How long a client may take to say goodbye. An outage must not hold up the shutdown. */
+const QUIT_TIMEOUT_MS = 2_000;
+
+/**
+ * Leaves Redis when everything else has ended. Not in `onModuleDestroy`: Nest runs that
+ * before `beforeApplicationShutdown`, in which streams still get events and give their
+ * slots back (sse-gateway-002-01, sse-gateway-003-02, sse-gateway-004-01).
+ */
+export class RedisLifecycle implements OnApplicationShutdown {
   constructor(
     private readonly sub: Redis,
     private readonly cmd: Redis,
   ) {}
 
-  async onModuleDestroy(): Promise<void> {
-    await Promise.allSettled([this.sub.quit(), this.cmd.quit()]);
+  async onApplicationShutdown(): Promise<void> {
+    await Promise.all([this.sub, this.cmd].map((client) => this.leave(client)));
+  }
+
+  private async leave(client: Redis): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Without a connection, QUIT would wait for the next one.
+    const late = new Promise((resolve) => (timer = setTimeout(resolve, QUIT_TIMEOUT_MS)));
+    await Promise.race([client.quit().catch(() => undefined), late]);
+    clearTimeout(timer);
+    client.disconnect();
   }
 }

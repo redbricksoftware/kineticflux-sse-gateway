@@ -99,6 +99,9 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
    */
   private readonly allConnections = new Set<ConnEntry>();
 
+  /** Slots that are being given back. The shutdown waits for them, before Redis is left. */
+  private readonly releases = new Set<Promise<void>>();
+
   /**
    * RES-SSE-3: true while a gateway-degraded broadcast has fired and no
    * matching gateway-recovered has fired yet. ioredis's 'reconnecting' event
@@ -264,7 +267,8 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
   /**
    * RES-SSE-4a: SIGTERM drain. Wired via Nest's `beforeApplicationShutdown`
    * hook, which runs AFTER `onModuleDestroy()` handlers but BEFORE Nest closes
-   * the underlying HTTP server (NestJS lifecycle-events docs) — i.e. before
+   * the underlying HTTP server (NestJS lifecycle-events docs) and before
+   * `onApplicationShutdown()`, where Redis is left (RedisLifecycle) — i.e. before
    * `forceCloseConnections: true` (appBootstrap.ts nestFactoryOptions)
    * forcibly severs every open SSE stream with zero warning. Requires
    * `app.enableShutdownHooks()` (main.ts) to be wired at all.
@@ -278,8 +282,9 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
    * means it lands on another pod); (3) wait up to `shutdownDrainMs` for those
    * connections to close NATURALLY (polled via `allConnections.size`, exiting
    * early the moment the last one leaves rather than always waiting out the
-   * full window); (4) return, letting Nest's shutdown sequence proceed to the
-   * `forceCloseConnections` backstop for any stragglers.
+   * full window); (4) end the streams that are left, and wait until every slot is
+   * given back; (5) return, letting Nest's shutdown sequence proceed to the
+   * `forceCloseConnections` backstop.
    *
    * Never throws: a shutdown path must not itself block or crash shutdown.
    */
@@ -299,6 +304,26 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
       await this.delay(Math.min(this.drainPollMs, remaining));
     }
     this.logger.log('SSE gateway drain window complete', { remainingConnections: this.allConnections.size });
+    for (const entry of [...this.allConnections]) entry.fail();
+    // Bounded by the command client's timeout.
+    await Promise.all(this.releases);
+  }
+
+  /** Never rejects: a slot that is not given back ages out (OrgSlotAccountingService). */
+  private releaseSlot(orgId: string, connId: string): Promise<void> {
+    const release = this.slots
+      .release(orgId, connId)
+      .catch((err: unknown) => this.logger.error('SSE slot release failed', { orgId, err }))
+      .finally(() => this.releases.delete(release));
+    this.releases.add(release);
+    return release;
+  }
+
+  private refuseDraining(res: Response): void {
+    res.statusCode = 503;
+    res.setHeader('Retry-After', '1');
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ error: 'gateway_shutting_down' }));
   }
 
   private delay(ms: number): Promise<void> {
@@ -357,13 +382,7 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
     // different pod immediately instead of admitting a stream (and consuming
     // a per-org slot) that will just be force-closed shortly after. Checked
     // BEFORE any admission work, mirroring the org-cap 429 branch below.
-    if (this.draining) {
-      res.statusCode = 503;
-      res.setHeader('Retry-After', '1');
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ error: 'gateway_shutting_down' }));
-      return;
-    }
+    if (this.draining) return this.refuseDraining(res);
 
     // RES-SSE-4b: process-wide soft connection ceiling, checked BEFORE the
     // per-org admit() so an instance already at capacity doesn't spend a
@@ -407,7 +426,13 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
     // here to the res.on('close') registration below everything is synchronous,
     // so no further disconnect can slip past unobserved.
     if (res.destroyed) {
-      await this.slots.release(orgId, connId).catch(() => undefined);
+      await this.releaseSlot(orgId, connId);
+      return;
+    }
+    // The shutdown began meanwhile, and has told those that were connected.
+    if (this.draining) {
+      this.refuseDraining(res);
+      await this.releaseSlot(orgId, connId);
       return;
     }
 
@@ -525,12 +550,8 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
       // SSE-PERF-006: the UNSUBSCRIBE and the per-org slot release are INDEPENDENT
       // resources and must not share a try — if unsubscribe rejects (subscriber
       // connection closing/reconnecting), the release must still run, or the org's
-      // slot is leaked. Each gets its own try/catch.
-      try {
-        await this.slots.release(orgId, connId);
-      } catch (err) {
-        this.logger.error('SSE slot release failed', { channel, err });
-      }
+      // slot is leaked.
+      await this.releaseSlot(orgId, connId);
       // UNSUBSCRIBE last, best-effort, and ONLY for a channel we actually subscribed
       // (the subscribedChannels gate keeps a never-subscribed channel — a
       // failed/hung/piggyback first-writer — from issuing an UNSUBSCRIBE against a
@@ -600,7 +621,7 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
         this.channels.delete(channel);
         // Roll back OUR slot; `cleaned` is already true so the res.end() 'close'
         // below no-ops.
-        await this.slots.release(orgId, connId).catch(() => undefined);
+        await this.releaseSlot(orgId, connId);
         if (!res.writableEnded) res.end();
         // SSE-BUG-001: fail-fast every piggybacked writer so its EventSource
         // reconnects and re-elects a fresh first-writer/SUBSCRIBE. Each fail()

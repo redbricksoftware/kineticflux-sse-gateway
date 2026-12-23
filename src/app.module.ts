@@ -31,7 +31,7 @@ import { SERVICE_NAME } from './constants.js';
     OrgSlotAccountingService,
     RunOwnershipService,
     ...redisProviders,
-    // Registered solely for its onModuleDestroy hook (quits Redis on shutdown) — nothing injects it.
+    // Registered solely for its onApplicationShutdown hook (quits Redis on shutdown) — nothing injects it.
     {
       provide: RedisLifecycle,
       inject: [SUBSCRIBER_REDIS, COMMAND_REDIS],

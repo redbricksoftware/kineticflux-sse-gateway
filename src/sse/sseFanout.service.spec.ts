@@ -1560,6 +1560,20 @@ describe('SseFanoutService SIGTERM drain (RES-SSE-4a)', () => {
     expect(slots.admit).not.toHaveBeenCalled();
   });
 
+  it('refuses a stream whose admission was under way when the drain began, and gives its slot back', async () => {
+    const { service, slots } = await buildService();
+    let admit!: (result: AdmitResult) => void;
+    slots.admit.mockReturnValueOnce(new Promise((resolve) => (admit = resolve)));
+    const res = makeRes();
+    const opened = service.subscribe('run-mid', 'org-abc', asResponse(res), NEVER);
+    await service.beforeApplicationShutdown('SIGTERM');
+    admit({ admitted: true, count: 1 });
+    await opened;
+
+    expect(res.statusCode).toBe(503);
+    expect(slots.release).toHaveBeenCalledWith('org-abc', connIdFromCall(slots));
+  });
+
   it('broadcasts a gateway-shutdown event to every already-connected client', async () => {
     const { service } = await buildService();
     const resA = makeRes();

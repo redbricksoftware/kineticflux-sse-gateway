@@ -127,8 +127,11 @@ every open SSE stream with zero warning. `beforeApplicationShutdown` (wired via
 3. The gateway waits up to `SHUTDOWN_DRAIN_MS` (default 4s) for those connections to
    close naturally — exiting early the moment the last one leaves, never waiting out
    the full window unnecessarily.
-4. Control returns to Nest's shutdown sequence, which then force-closes any stragglers
-   (`forceCloseConnections: true` — kept as the backstop, not replaced).
+   Until then they get run events as before.
+4. The gateway ends the streams that are left and waits until every per-org slot is given
+   back, so that viewers who come back on another pod are not counted twice.
+5. Control returns to Nest's shutdown sequence, which closes the server
+   (`forceCloseConnections: true` — kept as the backstop) and then leaves Redis.
 
 ### Gateway-level SSE events (RES-SSE-3b / RES-SSE-4a)
 In addition to per-run events (`event: <run-event-type>\ndata: <run-event-json>\n\n`,
