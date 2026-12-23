@@ -5,6 +5,7 @@ import type { Redis } from 'ioredis';
 import { KFLogger } from '@kineticflux/logger';
 import { runEventsChannel, RUN_FINISHED_EVENT_TYPE } from '../constants.js';
 import { SUBSCRIBER_REDIS } from '../redis/tokens.js';
+import { WaitingEvents } from './waitingEvents.js';
 import { parseNumericEnv, DEFAULT_MAX_SESSION_MS } from '../bootValidation.js';
 import { OrgSlotAccountingService } from './orgSlotAccounting.service.js';
 
@@ -19,8 +20,8 @@ interface ParsedFrame {
   msgRunId: string;
   /** Pre-sanitised event type (CR/LF stripped, fallback 'message'). */
   safeType: string;
-  /** Prebuilt SSE frame string ready to write. */
-  frame: string;
+  /** Prebuilt SSE frame ready to write. One buffer for all viewers: a text would be copied for each. */
+  frame: Buffer;
   /** True when this is the run-finished sentinel (triggers cleanup). */
   isFinished: boolean;
 }
@@ -46,7 +47,7 @@ interface ConnEntry {
    * `write` applies (a gateway event carries no channel or runId — see
    * `broadcastGatewayEvent`). Backpressure-aware, same as `write`.
    */
-  writeRaw: (frame: string) => void;
+  writeRaw: (frame: Buffer) => void;
   /** Tear down THIS connection (idempotent — routes to its own cleanup()). */
   fail: () => void;
   /** Bytes that this client has not taken yet. */
@@ -62,8 +63,12 @@ interface ConnEntry {
  */
 const MAX_BACKLOG_BYTES = 1024 * 1024;
 const MAX_BEHIND_MS = 30_000;
-/** What may wait for all clients together. Beyond it, the one with the most is cut off, whatever its speed. */
+/**
+ * What may wait in memory for all clients together, where an event counts once, however many
+ * wait for it. Beyond it, the client with the most is cut off.
+ */
 const MAX_TOTAL_BACKLOG_BYTES = 64 * 1024 * 1024;
+const HEARTBEAT = Buffer.from(': heartbeat\n\n');
 /** How long an ended response may take to hand over what is left of it. */
 const FLUSH_TIMEOUT_MS = 30_000;
 
@@ -117,7 +122,8 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
 
   /** Slots that are being given back. The shutdown waits for them, before Redis is left. */
   private readonly releases = new Set<Promise<void>>();
-  /** The clients with something waiting for them. */
+  private readonly waiting = new WaitingEvents();
+  /** The clients whose buffer is full, also those whose stream has ended and who have not taken the rest yet. */
   private readonly behind = new Set<ConnEntry>();
 
   /**
@@ -209,7 +215,7 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
       // no raw control chars), so this only bites a non-conforming publisher.
       const safeData = message.replace(/\r\n|\r|\n/g, '\ndata: ');
       // No `id:` line — see SSE-GW-2 comment in the writer below.
-      const frame = `event: ${safeType}\ndata: ${safeData}\n\n`;
+      const frame = Buffer.from(`event: ${safeType}\ndata: ${safeData}\n\n`);
       // Sentinel sourced from shared-dto (see constants.ts RUN_FINISHED_EVENT_TYPE)
       // so a terminal-event rename cannot silently disable proactive cleanup below
       // (2026-08-07-ssefanoutser-1-1).
@@ -272,7 +278,7 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
    * SSE-BUG-002(3)).
    */
   private broadcastGatewayEvent(eventType: string, data: Record<string, unknown>): void {
-    const frame = `event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`;
+    const frame = Buffer.from(`event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`);
     for (const entry of this.allConnections) {
       try {
         entry.writeRaw(frame);
@@ -339,12 +345,8 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
 
   /** Asked before each write, so one event may go beyond the limit by its own size. */
   private limitTotalBacklog(): void {
-    if (this.behind.size === 0) return;
-    let total = 0;
-    for (const entry of this.behind) total += entry.waiting();
-    while (total > MAX_TOTAL_BACKLOG_BYTES) {
+    while (this.waiting.bytes > MAX_TOTAL_BACKLOG_BYTES && this.behind.size > 0) {
       const farthest = [...this.behind].reduce((a, b) => (b.waiting() > a.waiting() ? b : a));
-      total -= farthest.waiting();
       farthest.cutOff();
     }
   }
@@ -512,17 +514,31 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
     // large frame does that on a healthy connection, and the client would never learn what
     // it missed (sse-gateway-004-04). Node keeps the frames. A client that falls too far
     // behind is cut off instead: it comes back, and asks for what it missed.
+    const held = new Set<() => void>();
+    const letGo = (): void => {
+      this.behind.delete(entry);
+      for (const release of held) release();
+      held.clear();
+    };
+    // Not at the end of the stream: the client may still take the rest.
+    res.on('close', letGo);
     const cutOff = (): void => {
       this.logger.warn('SSE client is too far behind; closing its stream', { channel, backlogBytes: res.writableLength });
       res.destroy();
+      letGo();
       void cleanup();
     };
-    const attemptWrite = (chunk: string): void => {
+    const attemptWrite = (chunk: Buffer): void => {
       if (cleaned || res.writableEnded) return;
       this.limitTotalBacklog();
       if (behindSince !== null && res.writableLength > MAX_BACKLOG_BYTES && Date.now() - behindSince > MAX_BEHIND_MS) cutOff();
       if (cleaned) return;
-      const ok = res.write(chunk);
+      const release = this.waiting.hold(chunk);
+      held.add(release);
+      const ok = res.write(chunk, () => {
+        held.delete(release);
+        release();
+      });
       if (!ok && behindSince === null) {
         behindSince = Date.now();
         this.behind.add(entry);
@@ -569,7 +585,6 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
       if (idleTimer) clearTimeout(idleTimer);
       if (session.timer) clearTimeout(session.timer); // SSE-SEC-001-A: clear the absolute cap
       this.allConnections.delete(entry); // RES-SSE-3/RES-SSE-4
-      this.behind.delete(entry);
       const set = this.channels.get(channel);
       set?.delete(entry);
       const isLast = !!set && set.size === 0;
@@ -693,7 +708,7 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
     // OrgSlotAccountingService (SSE-PERF-001) — a live connection never goes
     // stale; only a crashed/partitioned one stops refreshing and ages out.
     hb.timer = setInterval(() => {
-      if (behindSince === null) attemptWrite(': heartbeat\n\n');
+      if (behindSince === null) attemptWrite(HEARTBEAT);
       void this.slots.touch(orgId, connId);
     }, this.heartbeatMs);
     resetIdleTimer();

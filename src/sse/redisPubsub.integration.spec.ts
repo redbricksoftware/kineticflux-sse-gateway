@@ -39,7 +39,7 @@ function makeRes(): MinimalRes {
     setHeader: jest.fn(),
     flushHeaders: jest.fn(),
     write: jest.fn((c: string) => {
-      written.push(c);
+      written.push(String(c));
       return true;
     }),
     end: jest.fn(() => {
