@@ -18,6 +18,7 @@ interface MockPipeline {
 interface MockCommandRedis {
   zrem: jest.Mock;
   multi: jest.Mock;
+  pipeline: jest.Mock;
   /** Test-only view of the in-memory zsets: key -> (member -> score). */
   _zsets: Map<string, Map<string, number>>;
 }
@@ -58,12 +59,17 @@ function makeCommandRedis(): MockCommandRedis {
           });
           return pipeline;
         },
-        zadd: (key, score, member) => {
+        zadd: (key, ...args: unknown[]) => {
           ops.push(() => {
             const s = getSet(key);
-            const isNew = !s.has(member);
-            s.set(member, score);
-            return [null, isNew ? 1 : 0];
+            let added = 0;
+            for (let i = 0; i < args.length; i += 2) {
+              const score = args[i] as number;
+              const member = args[i + 1] as string;
+              if (!s.has(member)) added++;
+              s.set(member, score);
+            }
+            return [null, added];
           });
           return pipeline;
         },
@@ -79,6 +85,7 @@ function makeCommandRedis(): MockCommandRedis {
       };
       return pipeline;
     }),
+    pipeline: jest.fn(() => obj.multi()),
     _zsets: zsets,
   };
   return obj;
@@ -263,5 +270,21 @@ describe('OrgSlotAccountingService (SSE-PERF-001: crash-recoverable per-org slot
 
     await expect(service.touch('org-a', 'conn-1')).resolves.toBeUndefined();
     expect(logger.calls.some((c) => c.level === 'warn')).toBe(true);
+  });
+
+  it('touchBatch updates multiple orgs and connections in a single Redis pipeline', async () => {
+    const command = makeCommandRedis();
+    const { service } = await buildService({ command });
+
+    await service.touchBatch([
+      ['org-a', 'c1'],
+      ['org-a', 'c2'],
+      ['org-b', 'c3'],
+    ]);
+
+    expect(command.pipeline).toHaveBeenCalledTimes(1);
+    expect(command._zsets.get('sse:live:org-a')?.has('c1')).toBe(true);
+    expect(command._zsets.get('sse:live:org-a')?.has('c2')).toBe(true);
+    expect(command._zsets.get('sse:live:org-b')?.has('c3')).toBe(true);
   });
 });

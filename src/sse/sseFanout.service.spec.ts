@@ -118,6 +118,7 @@ function makeRedis(): MockRedis {
 interface MockSlots {
   admit: jest.Mock<Promise<AdmitResult>, [orgId: string, connId: string]>;
   touch: jest.Mock<Promise<void>, [orgId: string, connId: string]>;
+  touchBatch: jest.Mock<Promise<void>, [entries: ReadonlyArray<readonly [orgId: string, connId: string]>]>;
   release: jest.Mock<Promise<void>, [orgId: string, connId: string]>;
 }
 
@@ -125,6 +126,7 @@ function makeSlots(overrides?: Partial<MockSlots>): MockSlots {
   return {
     admit: jest.fn<Promise<AdmitResult>, [orgId: string, connId: string]>().mockResolvedValue({ admitted: true, count: 1 }),
     touch: jest.fn<Promise<void>, [orgId: string, connId: string]>().mockResolvedValue(undefined),
+    touchBatch: jest.fn<Promise<void>, [entries: ReadonlyArray<readonly [orgId: string, connId: string]>]>().mockResolvedValue(undefined),
     release: jest.fn<Promise<void>, [orgId: string, connId: string]>().mockResolvedValue(undefined),
     ...overrides,
   };
@@ -1321,15 +1323,15 @@ describe('SseFanoutService heartbeat + idle timeout (HIGH: dead-connection reapi
 
     jest.advanceTimersByTime(15000);
     expect(res._written.some((f) => f === ': heartbeat\n\n')).toBe(true);
-    expect(slots.touch).toHaveBeenCalledWith('org-abc', connId);
+    expect(slots.touchBatch).toHaveBeenCalledWith([['org-abc', connId]]);
 
     // Fires again on the next tick (it is an interval, not a one-shot).
     const countAfterFirst = res._written.filter((f) => f === ': heartbeat\n\n').length;
-    const touchCountAfterFirst = slots.touch.mock.calls.length;
+    const touchCountAfterFirst = slots.touchBatch.mock.calls.length;
     jest.advanceTimersByTime(15000);
     const countAfterSecond = res._written.filter((f) => f === ': heartbeat\n\n').length;
     expect(countAfterSecond).toBe(countAfterFirst + 1);
-    expect(slots.touch.mock.calls.length).toBe(touchCountAfterFirst + 1);
+    expect(slots.touchBatch.mock.calls.length).toBe(touchCountAfterFirst + 1);
   });
 
   it('clears the heartbeat interval on cleanup (no writes after client close)', async () => {

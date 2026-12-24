@@ -99,6 +99,32 @@ export class OrgSlotAccountingService {
     }
   }
 
+  /** Batch-refresh liveness scores across many orgs/connections in one Redis
+   * pipeline round-trip instead of 1 MULTI/EXEC per live connection. */
+  async touchBatch(entries: ReadonlyArray<readonly [orgId: string, connId: string]>): Promise<void> {
+    if (entries.length === 0) return;
+    const now = Date.now();
+    const byOrg = new Map<string, string[]>();
+    for (const [orgId, connId] of entries) {
+      const list = byOrg.get(orgId);
+      if (list) list.push(connId);
+      else byOrg.set(orgId, [connId]);
+    }
+    try {
+      const pipe = this.command.pipeline();
+      for (const [orgId, connIds] of byOrg) {
+        const key = sseLiveConnectionsKey(orgId);
+        const args: (string | number)[] = [];
+        for (const connId of connIds) args.push(now, connId);
+        pipe.zadd(key, ...args);
+        pipe.expire(key, KEY_SAFETY_TTL_SECONDS);
+      }
+      await pipe.exec();
+    } catch (err) {
+      this.logger.warn('SSE batched live-connection heartbeat refresh failed', { orgCount: byOrg.size, err });
+    }
+  }
+
   /** Remove this connection's slot. Idempotent (ZREM of an absent member is a
    * no-op) — safe to call more than once for the same connection. */
   async release(orgId: string, connId: string): Promise<void> {

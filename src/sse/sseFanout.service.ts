@@ -119,6 +119,9 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
    * ceiling (RES-SSE-4b, `allConnections.size`).
    */
   private readonly allConnections = new Set<ConnEntry>();
+  /** Live (orgId, connId) slots refreshed together on one shared interval per pod. */
+  private readonly liveSlotEntries = new Map<ConnEntry, readonly [string, string]>();
+  private slotTouchTimer: ReturnType<typeof setInterval> | null = null;
 
   /** Slots that are being given back. The shutdown waits for them, before Redis is left. */
   private readonly releases = new Set<Promise<void>>();
@@ -314,6 +317,10 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
    */
   async beforeApplicationShutdown(signal?: string): Promise<void> {
     this.draining = true;
+    if (this.slotTouchTimer) {
+      clearInterval(this.slotTouchTimer);
+      this.slotTouchTimer = null;
+    }
     this.logger.log('SSE gateway draining for shutdown', {
       signal,
       drainMs: this.shutdownDrainMs,
@@ -577,6 +584,13 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
     // as the connection is registered (mirrors res.on('close', ...) above, which
     // is also registered before any further await) — removed by cleanup() below.
     this.allConnections.add(entry);
+    this.liveSlotEntries.set(entry, [orgId, connId]);
+    if (!this.slotTouchTimer) {
+      this.slotTouchTimer = setInterval(() => {
+        if (this.liveSlotEntries.size > 0) void this.slots.touchBatch([...this.liveSlotEntries.values()]);
+      }, this.heartbeatMs);
+      this.slotTouchTimer.unref?.();
+    }
 
     const cleanup = async (): Promise<void> => {
       if (cleaned) return;
@@ -585,6 +599,11 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
       if (idleTimer) clearTimeout(idleTimer);
       if (session.timer) clearTimeout(session.timer); // SSE-SEC-001-A: clear the absolute cap
       this.allConnections.delete(entry); // RES-SSE-3/RES-SSE-4
+      this.liveSlotEntries.delete(entry);
+      if (this.liveSlotEntries.size === 0 && this.slotTouchTimer) {
+        clearInterval(this.slotTouchTimer);
+        this.slotTouchTimer = null;
+      }
       const set = this.channels.get(channel);
       set?.delete(entry);
       const isLast = !!set && set.size === 0;
@@ -709,7 +728,6 @@ export class SseFanoutService implements OnModuleInit, BeforeApplicationShutdown
     // stale; only a crashed/partitioned one stops refreshing and ages out.
     hb.timer = setInterval(() => {
       if (behindSince === null) attemptWrite(HEARTBEAT);
-      void this.slots.touch(orgId, connId);
     }, this.heartbeatMs);
     resetIdleTimer();
 
