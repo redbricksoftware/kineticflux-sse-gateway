@@ -442,9 +442,9 @@ export class RunOwnershipService {
    */
   async getRunOrg(flowRunId: string, requestId?: string, orgId?: string, userId?: string): Promise<string | null> {
     const baseUrl = process.env.SVC_INTERNAL_URL;
-    const token = process.env.SVC_INTERNAL_TOKEN;
+    const token = process.env.SSE_GATEWAY_INTERNAL_TOKEN || process.env.SVC_INTERNAL_TOKEN;
     if (!baseUrl || !token) {
-      this.logger.error('Run-ownership check misconfigured: SVC_INTERNAL_URL or SVC_INTERNAL_TOKEN unset', {
+      this.logger.error('Run-ownership check misconfigured: SVC_INTERNAL_URL or SSE_GATEWAY_INTERNAL_TOKEN / SVC_INTERNAL_TOKEN unset', {
         hasUrl: Boolean(baseUrl),
         hasToken: Boolean(token),
       });

@@ -134,7 +134,7 @@ export function validateJwtAccessSecret(secret: string | undefined, nodeEnv = pr
 export function validateSvcInternalToken(token: string | undefined, nodeEnv = process.env.NODE_ENV): void {
   if (isDevelopmentEnv(nodeEnv)) return;
   if (!token || token.trim().length === 0) {
-    throw new Error('SVC_INTERNAL_TOKEN is required outside development (run-ownership check)');
+    throw new Error('SSE_GATEWAY_INTERNAL_TOKEN (or legacy SVC_INTERNAL_TOKEN) is required outside development (run-ownership check)');
   }
 }
 

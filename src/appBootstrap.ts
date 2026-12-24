@@ -15,7 +15,7 @@ import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, va
 export function validateBootEnv(env: NodeJS.ProcessEnv = process.env, logger?: BootWarnLogger): void {
   const nodeEnv = env.NODE_ENV;
   validateSvcInternalUrl(env.SVC_INTERNAL_URL, nodeEnv);
-  validateSvcInternalToken(env.SVC_INTERNAL_TOKEN, nodeEnv);
+  validateSvcInternalToken(env.SSE_GATEWAY_INTERNAL_TOKEN || env.SVC_INTERNAL_TOKEN, nodeEnv);
   validateJwtAccessSecret(env.JWT_ACCESS_SECRET, nodeEnv);
 
   // SSE-GW-11/SSE-GW-7: numeric tuning envs — a typo'd value fails boot rather

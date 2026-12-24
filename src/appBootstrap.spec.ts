@@ -76,6 +76,17 @@ describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
     ).not.toThrow();
   });
 
+  it('passes when only SSE_GATEWAY_INTERNAL_TOKEN is set without SVC_INTERNAL_TOKEN (High #5)', () => {
+    expect(() =>
+      validateBootEnv({
+        NODE_ENV: 'production',
+        SVC_INTERNAL_URL: 'https://svc.internal:3000',
+        SSE_GATEWAY_INTERNAL_TOKEN: 'dedicated-tok',
+        JWT_ACCESS_SECRET: 'a'.repeat(48),
+      }),
+    ).not.toThrow();
+  });
+
   // RW-POLISH-sse-3: SVC_RUN_OWNER_CACHE_MAX_SIZE / SVC_RUN_OWNER_MISS_COUNTER_MAX_SIZE
   // (formerly boot-validated here, SSE-SEC-005 / SSE-SEC-004) were hard caps on
   // the ownership cache's and miss-rate limiter's per-process in-memory Maps.

@@ -36,56 +36,58 @@ function makeCommandRedis(): MockCommandRedis {
     return s;
   };
 
+  const makePipeline = (): MockPipeline => {
+    const ops: PipelineOp[] = [];
+    const pipeline: MockPipeline = {
+      zremrangebyscore: (key, _min, max) => {
+        ops.push(() => {
+          const s = getSet(key);
+          let removed = 0;
+          for (const [member, score] of [...s.entries()]) {
+            if (score <= max) {
+              s.delete(member);
+              removed++;
+            }
+          }
+          return [null, removed];
+        });
+        return pipeline;
+      },
+      zadd: (key, ...args: unknown[]) => {
+        ops.push(() => {
+          const s = getSet(key);
+          let added = 0;
+          for (let i = 0; i < args.length; i += 2) {
+            const score = args[i] as number;
+            const member = args[i + 1] as string;
+            if (!s.has(member)) added++;
+            s.set(member, score);
+          }
+          return [null, added];
+        });
+        return pipeline;
+      },
+      zcard: (key) => {
+        ops.push(() => [null, getSet(key).size]);
+        return pipeline;
+      },
+      expire: (_key, _ttl) => {
+        ops.push(() => [null, 1]);
+        return pipeline;
+      },
+      exec: (): Promise<[Error | null, unknown][]> => Promise.resolve(ops.map((op) => op())),
+    };
+    return pipeline;
+  };
+
   const obj: MockCommandRedis = {
     zrem: jest.fn((key: string, member: string) => {
       const s = zsets.get(key);
       if (!s) return Promise.resolve(0);
       return Promise.resolve(s.delete(member) ? 1 : 0);
     }),
-    multi: jest.fn(() => {
-      const ops: PipelineOp[] = [];
-      const pipeline: MockPipeline = {
-        zremrangebyscore: (key, _min, max) => {
-          ops.push(() => {
-            const s = getSet(key);
-            let removed = 0;
-            for (const [member, score] of [...s.entries()]) {
-              if (score <= max) {
-                s.delete(member);
-                removed++;
-              }
-            }
-            return [null, removed];
-          });
-          return pipeline;
-        },
-        zadd: (key, ...args: unknown[]) => {
-          ops.push(() => {
-            const s = getSet(key);
-            let added = 0;
-            for (let i = 0; i < args.length; i += 2) {
-              const score = args[i] as number;
-              const member = args[i + 1] as string;
-              if (!s.has(member)) added++;
-              s.set(member, score);
-            }
-            return [null, added];
-          });
-          return pipeline;
-        },
-        zcard: (key) => {
-          ops.push(() => [null, getSet(key).size]);
-          return pipeline;
-        },
-        expire: (_key, _ttl) => {
-          ops.push(() => [null, 1]);
-          return pipeline;
-        },
-        exec: (): Promise<[Error | null, unknown][]> => Promise.resolve(ops.map((op) => op())),
-      };
-      return pipeline;
-    }),
-    pipeline: jest.fn(() => obj.multi()),
+    multi: jest.fn(makePipeline),
+    pipeline: jest.fn(makePipeline),
     _zsets: zsets,
   };
   return obj;

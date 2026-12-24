@@ -234,6 +234,26 @@ describe('RunOwnershipService', () => {
     expect(Math.abs(Number(ts) - Math.floor(Date.now() / 1000))).toBeLessThan(5);
   });
 
+  it('prefers SSE_GATEWAY_INTERNAL_TOKEN over SVC_INTERNAL_TOKEN when set (High #5)', async () => {
+    const dedicated = 'dedicated-sse-gateway-token-123456';
+    process.env.SSE_GATEWAY_INTERNAL_TOKEN = dedicated;
+    try {
+      fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+      await service.getRunOrg(RUN);
+      const init = fetchMock.mock.calls[0][1];
+      expect(init.headers.Authorization).toBe(`Bearer ${dedicated}`);
+
+      // Also works when legacy SVC_INTERNAL_TOKEN is unset completely
+      delete process.env.SVC_INTERNAL_TOKEN;
+      fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ organizationId: ORG }) });
+      await expect(service.getRunOrg('00000000-0000-0000-0000-000000000099')).resolves.toBe(ORG);
+      expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe(`Bearer ${dedicated}`);
+    } finally {
+      delete process.env.SSE_GATEWAY_INTERNAL_TOKEN;
+      process.env.SVC_INTERNAL_TOKEN = TOKEN;
+    }
+  });
+
   it('returns null on 404 (run not found)', async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: () => Promise.resolve({}) });
     await expect(service.getRunOrg(RUN)).resolves.toBeNull();
