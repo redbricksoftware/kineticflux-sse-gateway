@@ -1,6 +1,7 @@
 {
   "name": "@kineticflux/sse-gateway",
   "version": "0.1.91",
+  "license": "Elastic-2.0",
   "private": true,
   "type": "module",
   "engines": {

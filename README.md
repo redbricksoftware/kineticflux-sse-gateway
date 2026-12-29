@@ -1,4 +1,29 @@
-# sse-gateway
+<h1 align="center">@kineticflux/sse-gateway</h1>
+
+<p align="center">
+  Per-run Server-Sent Events fan-out gateway for the Kinetic Flux iPaaS.
+</p>
+
+<p align="center">
+  <a href="https://github.com/redbricksoftware/kineticflux-sse-gateway/blob/main/package.json"><img src="https://img.shields.io/github/package-json/v/redbricksoftware/kineticflux-sse-gateway?color=0ea5e9&label=version" alt="Version" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Elastic%202.0-22c55e" alt="License: Elastic License 2.0" /></a>
+  <a href="https://github.com/redbricksoftware/kineticflux-sse-gateway/actions/workflows/ci.yml"><img src="https://github.com/redbricksoftware/kineticflux-sse-gateway/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build Status" /></a>
+  <a href="https://github.com/sponsors/redbricksoftware"><img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white" alt="Sponsor RedBrick Software" /></a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/NestJS-12-E0234E?logo=nestjs&logoColor=white" alt="NestJS 12" />
+  <img src="https://img.shields.io/badge/TypeScript-6-3178C6?logo=typescript&logoColor=white" alt="TypeScript 6" />
+  <img src="https://img.shields.io/badge/Redis-Pub%2FSub-DC382D?logo=redis&logoColor=white" alt="Redis Pub/Sub" />
+  <img src="https://img.shields.io/badge/database-none-10b981" alt="No database" />
+</p>
+
+<p align="center">
+  <a href="#scripts">Scripts</a> ·
+  <a href="#environment-variables">Environment</a> ·
+  <a href="#operational-notes">Operations</a> ·
+  <a href="#license">License</a>
+</p>
 
 Per-run SSE fan-out gateway for kineticflux. Runs on `:3003` (Redis-only — no DB). The
 svc stream→pub-sub bridge `PUBLISH`es into `kf:run:<runId>` Redis channels when run
@@ -152,3 +177,8 @@ the canonical implementation.
 ### Git hooks (CFG-8)
 Run `npm run hooks:install` once after cloning. This installs the `.githooks/`
 pre-commit hook that auto-bumps the patch version on every commit.
+
+## License
+
+[Elastic License 2.0](./LICENSE) © Red Brick Software. You can use, modify, and self-host this software, but you may
+not offer it to third parties as a hosted or managed service.
