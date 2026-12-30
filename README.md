@@ -178,6 +178,10 @@ the canonical implementation.
 Run `npm run hooks:install` once after cloning. This installs the `.githooks/`
 pre-commit hook that auto-bumps the patch version on every commit.
 
+## Contributing
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems privately, as described in [SECURITY.md](SECURITY.md).
+
 ## License
 
 [Elastic License 2.0](./LICENSE) © Red Brick Software. You can use, modify, and self-host this software, but you may
