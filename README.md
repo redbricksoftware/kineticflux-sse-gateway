@@ -86,6 +86,7 @@ dev loop stays Docker-free. Scenario-by-scenario detail: [`test/chaos/README.md`
 | `SVC_RUN_OWNER_MISS_WINDOW_MS` | no | `60000` | Fixed window (ms) for the per-(org,user) `SVC_RUN_OWNER_MAX_MISSES` counter. Windows are FIXED, globally-aligned buckets (`floor(now / SVC_RUN_OWNER_MISS_WINDOW_MS)`), not a per-identity rolling window — the standard fixed-window-counter tradeoff, in exchange for the counter living in Redis and being trivially safe to refund across window rollovers (RW-POLISH-sse-3) |
 | `NODE_ENV` | — | — | `development` relaxes JWT/URL/CORS validation + enables dev secret default |
 
+The gateway reads `.env` of its working directory at start, if there is one. What is set in the environment wins.
 See `.env.example` for local-dev placeholder values.
 
 ## Operational notes

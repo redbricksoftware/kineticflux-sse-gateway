@@ -23,7 +23,8 @@ import { isDevelopmentEnv } from '../bootValidation.js';
  */
 export function buildJwtModuleOptions(nodeEnv: string | undefined = process.env.NODE_ENV, secret: string | undefined = process.env.JWT_ACCESS_SECRET): JwtModuleOptions {
   return {
-    secret: secret ?? (isDevelopmentEnv(nodeEnv) ? 'dev-access-secret' : undefined),
+    // `||`: a name left empty in `.env` counts as not set.
+    secret: secret || (isDevelopmentEnv(nodeEnv) ? 'dev-access-secret' : undefined),
     verifyOptions: { algorithms: ['HS256'] },
   };
 }

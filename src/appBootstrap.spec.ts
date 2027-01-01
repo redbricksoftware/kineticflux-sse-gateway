@@ -1,3 +1,4 @@
+import { jest } from '@jest/globals';
 import type { INestApplication } from '@nestjs/common';
 import { validateBootEnv, nestFactoryOptions, configureApp } from './appBootstrap.js';
 
@@ -49,6 +50,16 @@ describe('configureApp (SSE-TEST-002: helmet + strict CORS allowlist)', () => {
 });
 
 describe('validateBootEnv (SSE-TEST-002: ordered validator sequence)', () => {
+  it.each([
+    [{ NODE_ENV: 'development' }, 1],
+    [{ NODE_ENV: 'development', JWT_ACCESS_SECRET: '' }, 1],
+    [{ NODE_ENV: 'development', JWT_ACCESS_SECRET: 'same-as-svc' }, 0],
+  ])('says so when it falls back to the development secret: %j', (env, warnings) => {
+    const logger = { warn: jest.fn() };
+    validateBootEnv(env, logger);
+    expect(logger.warn).toHaveBeenCalledTimes(warnings);
+  });
+
   it('throws when a required var is missing in production', () => {
     expect(() => validateBootEnv({ NODE_ENV: 'production' })).toThrow(/SVC_INTERNAL_URL/);
   });

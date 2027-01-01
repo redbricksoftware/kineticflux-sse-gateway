@@ -1,5 +1,7 @@
+import { KFLogger } from '@kineticflux/logger';
 import helmet from 'helmet';
 import type { INestApplication, NestApplicationOptions } from '@nestjs/common';
+import { SERVICE_NAME } from './constants.js';
 import { validateSvcInternalUrl, requireCorsOrigins, validateJwtAccessSecret, validateSvcInternalToken, validateNumericEnv, validateSessionCapWithinTokenTtl, isDevelopmentEnv, DEFAULT_MAX_SESSION_MS, type BootWarnLogger } from './bootValidation.js';
 
 /**
@@ -17,6 +19,9 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env, logger?: B
   validateSvcInternalUrl(env.SVC_INTERNAL_URL, nodeEnv);
   validateSvcInternalToken(env.SSE_GATEWAY_INTERNAL_TOKEN || env.SVC_INTERNAL_TOKEN, nodeEnv);
   validateJwtAccessSecret(env.JWT_ACCESS_SECRET, nodeEnv);
+  if (!env.JWT_ACCESS_SECRET && isDevelopmentEnv(nodeEnv)) {
+    (logger ?? new KFLogger({ service: SERVICE_NAME })).warn('JWT_ACCESS_SECRET is not set, so the development default is used. If svc has its own, every live stream is refused with 401.');
+  }
 
   // SSE-GW-11/SSE-GW-7: numeric tuning envs — a typo'd value fails boot rather
   // than silently becoming a NaN-interval busy-loop or zero-cap at runtime.

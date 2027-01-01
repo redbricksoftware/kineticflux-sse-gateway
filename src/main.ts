@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import './loadEnvFile.js';
 import { NestFactory } from '@nestjs/core';
 import { KFLogger } from '@kineticflux/logger';
 import { AppModule } from './app.module.js';

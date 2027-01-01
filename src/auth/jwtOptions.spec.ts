@@ -5,6 +5,11 @@ import { buildJwtModuleOptions } from './jwtOptions.js';
 // had no coverage; extracting the factory makes them directly assertable so a
 // regression (dropped algorithm pin, broken dev fallback) fails a test.
 describe('buildJwtModuleOptions (SSE-TEST-001)', () => {
+  it('treats an empty secret as not set', () => {
+    expect(buildJwtModuleOptions('development', '').secret).toBe('dev-access-secret');
+    expect(buildJwtModuleOptions('production', '').secret).toBeUndefined();
+  });
+
   it('pins the verify algorithm to HS256 only', () => {
     expect(buildJwtModuleOptions('production', 'a'.repeat(48)).verifyOptions).toEqual({ algorithms: ['HS256'] });
   });
