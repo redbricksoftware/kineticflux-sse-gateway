@@ -64,6 +64,7 @@ dev loop stays Docker-free. Scenario-by-scenario detail: [`test/chaos/README.md`
 | Var | Required (prod) | Default | Purpose |
 |---|---|---|---|
 | `JWT_ACCESS_SECRET` | yes | `dev-access-secret` (dev only) | Verifies svc access tokens — MUST equal svc's `JWT_ACCESS_SECRET` or every stream 401s (signature verification fails in `SseAuthGuard` before any org/ownership 403 gate) |
+| `INTERNAL_HTTP_HOSTS` | no | — | Containers of a private network that may be called over plain http, e.g. `svc` |
 | `SVC_INTERNAL_URL` | yes (https, non-loopback, origin only — no path) | — | svc base URL for the run-ownership check |
 | `SVC_INTERNAL_TOKEN` | yes | — | Bearer + HMAC key for `/internal/runs/:id/owner` |
 | `CORS_ALLOWED_ORIGINS` | yes | — | Comma-separated strict origin allowlist (no `*`) |

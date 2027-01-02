@@ -2,6 +2,7 @@ import { assertPublicUrlSync } from '@kineticflux/shared-dto/network';
 import { isProductionLike } from '@kineticflux/shared-dto/env/isProductionLike';
 import { KFLogger } from '@kineticflux/logger';
 import { SERVICE_NAME } from './constants.js';
+import { internalHttpHosts } from './internalHttpHosts.js';
 
 /**
  * Minimal boot-time warn sink. The boot-env validators run BEFORE the Nest DI graph
@@ -66,7 +67,8 @@ const MIN_JWT_SECRET_LENGTH = 32;
  * to a private/cluster IP, so this is NOT the full reject-all-private SSRF
  * posture used for user-supplied URLs. We use only the helper's
  * scheme + parse + loopback guarantees (the sync variant does not resolve DNS,
- * so RFC-1918 hostnames pass). Local dev keeps `http://localhost`.
+ * so RFC-1918 hostnames pass). Local dev keeps `http://localhost`. Plain http is only for a
+ * container that INTERNAL_HTTP_HOSTS names.
  *
  * SSE-QUAL-004: also enforce the path-less (origin-only) constraint at boot.
  * RunOwnershipService.getRunOrg fails closed on any SVC_INTERNAL_URL that carries a
@@ -78,7 +80,8 @@ const MIN_JWT_SECRET_LENGTH = 32;
 export function validateSvcInternalUrl(rawUrl: string | undefined, nodeEnv = process.env.NODE_ENV): void {
   if (isDevelopmentEnv(nodeEnv)) return; // local dev keeps http://localhost
   if (!rawUrl) throw new Error('SVC_INTERNAL_URL is required outside development');
-  assertPublicUrlSync(rawUrl, 'SVC_INTERNAL_URL', { allowedSchemes: new Set(['https:']) });
+  const isNamedContainer = URL.canParse(rawUrl) && internalHttpHosts().has(new URL(rawUrl).hostname);
+  assertPublicUrlSync(rawUrl, 'SVC_INTERNAL_URL', { allowedSchemes: new Set(isNamedContainer ? ['http:', 'https:'] : ['https:']) });
   // assertPublicUrlSync already parsed+validated the URL, so this cannot throw.
   // Origin-only means no path AND no query/fragment: `…/?x=1` and `…/#frag` keep
   // pathname === '/', so checking pathname alone let them boot green despite the

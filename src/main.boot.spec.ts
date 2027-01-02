@@ -15,6 +15,25 @@ describe('validateSvcInternalUrl (HIGH-3)', () => {
   it('rejects http scheme in production (only https allowed)', () => {
     expect(() => validateSvcInternalUrl('http://svc.internal:3000', 'production')).toThrow(/host not allowed/i);
   });
+  describe('with INTERNAL_HTTP_HOSTS', () => {
+    const before = process.env.INTERNAL_HTTP_HOSTS;
+    afterEach(() => {
+      if (before === undefined) delete process.env.INTERNAL_HTTP_HOSTS;
+      else process.env.INTERNAL_HTTP_HOSTS = before;
+    });
+
+    it('allows http to the named container, and to no other host', () => {
+      process.env.INTERNAL_HTTP_HOSTS = 'svc';
+      expect(() => validateSvcInternalUrl('http://svc:3000', 'production')).not.toThrow();
+      expect(() => validateSvcInternalUrl('http://svc.internal:3000', 'production')).toThrow(/host not allowed/i);
+      expect(() => validateSvcInternalUrl('http://svc:3000/path', 'production')).toThrow(/origin only/i);
+    });
+
+    it.each(['svc.example.com', '10.0.0.1', '2130706433', 'localhost', 'http://svc'])('refuses to start with %s in the list', (name) => {
+      process.env.INTERNAL_HTTP_HOSTS = name;
+      expect(() => validateSvcInternalUrl('http://svc:3000', 'production')).toThrow(/names of containers/);
+    });
+  });
   it('rejects loopback host in production', () => {
     expect(() => validateSvcInternalUrl('https://localhost:3000', 'production')).toThrow(/host not allowed/i);
     expect(() => validateSvcInternalUrl('https://127.0.0.1:3000', 'production')).toThrow(/host not allowed/i);
